@@ -9,6 +9,7 @@ import warnings
 import zipfile
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -16,7 +17,6 @@ import pytest
 from scipy import signal
 
 import skrf as rf
-from skrf import setup_pylab
 from skrf.circuit import Circuit
 from skrf.constants import S_DEF_HFSS_DEFAULT, S_DEFINITIONS
 from skrf.frequency import Frequency, InvalidFrequencyWarning
@@ -28,11 +28,15 @@ from skrf.network import (
     concat_ports,
     connect,
     fix_z0_shape,
+    g2s,
     h2s,
+    innerconnect,
     n_twoports_2_nport,
+    one_port_2_two_port,
     parallelconnect,
     renormalize_s,
     s2a,
+    s2g,
     s2h,
     s2s,
     s2s_active,
@@ -40,6 +44,7 @@ from skrf.network import (
     s2vswr_active,
     s2y,
     s2z,
+    stitch,
     subnetwork,
     t2s,
     two_port_reflect,
@@ -84,7 +89,6 @@ class NetworkTestCase(unittest.TestCase):
         this also tests the ability to read touchstone files
         without an error
         """
-        setup_pylab()
         self.test_dir = os.path.dirname(os.path.abspath(__file__))+'/'
         self.ntwk1 = rf.Network(os.path.join(self.test_dir, 'ntwk1.s2p'))
         self.ntwk2 = rf.Network(os.path.join(self.test_dir, 'ntwk2.s2p'))
@@ -155,6 +159,37 @@ class NetworkTestCase(unittest.TestCase):
         n=rf.Network(f=self.freq.f, f_unit=self.freq.unit)
         np.allclose(n.f, self.freq.f)
 
+    def test_configured_unit_preserves_raw_frequency_input(self):
+        with patch.object(rf.constants, "FREQ_UNIT_DEFAULT", "GHz"):
+            raw_hz = rf.Network(f=[1e6, 2e6], s=[0.1, 0.2])
+            explicit = rf.Network(f=[1, 2], f_unit="MHz", s=[0.1, 0.2])
+            sequence = rf.Network(frequency=[1, 2], f_unit="MHz", s=[0.1, 0.2])
+            self.assertEqual(rf.constants.FREQ_UNIT_DEFAULT, "GHz")
+
+        for network, unit, scaled in (
+            (raw_hz, "GHz", [0.001, 0.002]),
+            (explicit, "MHz", [1, 2]),
+            (sequence, "MHz", [1, 2]),
+        ):
+            with self.subTest(unit=unit, network=network):
+                self.assertEqual(network.frequency.unit, unit)
+                np.testing.assert_array_equal(network.f, [1e6, 2e6])
+                np.testing.assert_allclose(network.frequency.f_scaled, scaled)
+
+    def test_configured_unit_does_not_mutate_source_frequencies(self):
+        with patch.object(rf.constants, "FREQ_UNIT_DEFAULT", None):
+            original = rf.Frequency.from_f([1, 2], unit="MHz")
+        for default, f_unit, expected in (("GHz", None, "GHz"), ("GHz", "kHz", "kHz"), (None, "kHz", "kHz")):
+            with self.subTest(default=default, f_unit=f_unit), patch.object(rf.constants, "FREQ_UNIT_DEFAULT", default):
+                network = rf.Network(frequency=original, noise_freq=original, s=[0.1, 0.2], f_unit=f_unit)
+                for frequency in (network.frequency, network.noise_freq):
+                    self.assertIsNot(frequency, original)
+                    self.assertEqual(frequency.unit, expected)
+                    np.testing.assert_array_equal(frequency.f, [1e6, 2e6])
+
+        self.assertEqual(original.unit, "MHz")
+        np.testing.assert_array_equal(original.f, [1e6, 2e6])
+
     def test_timedomain(self):
         t = self.ntwk1.s11.s_time
         s = self.ntwk1.s11.s
@@ -169,10 +204,70 @@ class NetworkTestCase(unittest.TestCase):
         for window in ["hamming", ('kaiser', 6)]:
             gated1 = self.ntwk1.s11.time_gate(0,.2, t_unit='ns', window=window, fft_window=window)
 
-            get_window = partial(signal.get_window, window)
+            # the time-domain gate is symmetric, the frequency-domain window is periodic
+            gate_window = partial(signal.get_window, window, fftbins=False)
+            fft_window = partial(signal.get_window, window)
 
-            gated2 = self.ntwk1.s11.time_gate(0,.2, t_unit='ns', window=get_window, fft_window=get_window)
+            gated2 = self.ntwk1.s11.time_gate(0,.2, t_unit='ns', window=gate_window, fft_window=fft_window)
             assert gated1 == gated2
+
+    def test_time_gate_preserves_flat_response(self):
+        """A flat response gated around t=0 must come back unchanged.
+
+        The gate is a symmetric window whose peak sample sits on t = 0, so the zero-lag term
+        of the frequency-domain kernel is exactly one and a constant reflection coefficient is
+        passed through untouched. A periodic window is symmetric about sample `window_width / 2`
+        instead, which puts the peak half a sample late and scales the gated data by a constant
+        slightly below one.
+        """
+        s0 = 0.9 - 0.3j
+
+        # Sweep an even and an odd number of frequency points and an even and an odd
+        # half-width k. The resulting gate width 2 * k + 1 is always odd, which is
+        # intended: only an odd window has a single center sample on which
+        # gate(t = 0) = 1 can be imposed, so the invariant does not apply to even widths.
+        for npoints in (256, 257):
+            freq = Frequency(67, 110, npoints, unit='GHz')
+            ntwk = rf.Network(frequency=freq, s=np.full(npoints, s0))
+            dt = 1 / (npoints * freq.step)
+
+            for k in (20, 21):
+                # gate edges placed exactly on time samples, so that the gate covers
+                # the 2 * k + 1 samples centered on t = 0 without any rounding ambiguity
+                for method, kwargs in (('convolution', {'conv_mode': 'wrap'}),
+                                       ('convolution', {'conv_mode': 'reflect'}),
+                                       ('fft', {'fft_window': None})):
+                    gated = ntwk.time_gate(center=0, span=2 * k * dt, t_unit='s',
+                                           window=('kaiser', 10), method=method, **kwargs)
+                    np.testing.assert_allclose(
+                        gated.s.flatten(), s0, rtol=1e-12, atol=1e-12,
+                        err_msg=f'npoints={npoints}, k={k}, method={method}, {kwargs}')
+
+    def test_time_gate_spans_closed_interval(self):
+        """The gate covers the closed sample interval [start, stop], both edges included."""
+        npoints = 128
+        freq = Frequency(1, npoints, npoints, unit='GHz')
+        dt = 1 / (npoints * freq.step)
+        center_idx = npoints // 2
+        k = 10
+
+        # impulses on the two gate edge samples and on the first sample outside the gate
+        t_domain = np.zeros(npoints, dtype=complex)
+        t_domain[[center_idx - k, center_idx + k, center_idx + k + 1]] = 1
+        ntwk = rf.Network(frequency=freq, s=np.fft.fft(np.fft.ifftshift(t_domain)))
+
+        t_expected = t_domain.copy()
+        t_expected[center_idx + k + 1] = 0
+        expected = np.fft.fft(np.fft.ifftshift(t_expected))
+
+        # a boxcar gate keeps the samples it covers untouched, so this pins the gate
+        # support without depending on the shape of the window
+        for method, kwargs in (('fft', {'fft_window': None}),
+                               ('convolution', {'conv_mode': 'wrap'})):
+            gated = ntwk.time_gate(center=0, span=2 * k * dt, t_unit='s',
+                                   window='boxcar', method=method, **kwargs)
+            np.testing.assert_allclose(gated.s.flatten(), expected, rtol=1e-12, atol=1e-12,
+                                       err_msg=f'method={method}, {kwargs}')
 
     def test_time_gate_raises(self):
         ntwk = self.ntwk1
@@ -195,6 +290,68 @@ class NetworkTestCase(unittest.TestCase):
         # Auto gate should not raise
         gated = ntwk.s11.time_gate()
         self.assertTrue(len(gated)== len(ntwk))
+
+    def test_autogate_ignores_t_unit(self):
+        """In auto-gate mode `t_unit` has nothing to label, so it must not change the result.
+
+        `t_unit` states the unit of `start`, `stop`, `center` and `span`. When all four are
+        None the gate is determined by the data alone: the centre is the tallest time-domain
+        peak and the span is the distance to the second tallest. Passing a different unit for
+        arguments that were not passed cannot move the gate.
+
+        The gate edges land on the same integer sample indices whatever the unit, so all three
+        networks come out of identical FFT operations and the comparison is exact.
+
+        The second assertion pins the gate against a reference built here, without calling
+        `time_gate()`: two reflections are placed by hand at -8 and +20 samples from t = 0, so
+        the documented auto-gate rule (centre on the tallest peak, span equal to the distance
+        between the two tallest) puts a boxcar over the closed sample interval [20-14, 20+14].
+
+        The third assertion covers the mixed case, where one of centre and span is given and
+        the other is detected. The given one is expressed in `t_unit` and the detected one is
+        not, so the gate must land on the same samples for every unit there too.
+        """
+        npoints = 128
+        freq = Frequency(1, npoints, npoints, unit='GHz')
+        dt = 1 / (npoints * freq.step)
+        center_idx = npoints // 2  # index of t = 0 on the fftshift-ed time axis
+
+        # a 1e-9 floor keeps s_time_db finite for the peak finder; it is 180 dB below the
+        # reflections and cannot move them
+        t_domain = np.full(npoints, 1e-9, dtype=complex)
+        t_domain[center_idx - 8] = 0.4
+        t_domain[center_idx + 20] = 1.0
+        ntwk = rf.Network(frequency=freq, s=np.fft.fft(np.fft.ifftshift(t_domain)))
+
+        # a boxcar gate and no frequency-domain window keep the covered samples untouched,
+        # so the result is pinned without depending on the shape of any window
+        gated = {unit: ntwk.time_gate(window='boxcar', fft_window=None, t_unit=unit)
+                 for unit in ('s', 'ns', 'ps')}
+
+        for unit in ('s', 'ps'):
+            np.testing.assert_array_equal(
+                gated[unit].s, gated['ns'].s,
+                err_msg=f"auto-gate result differs between t_unit='{unit}' and t_unit='ns'")
+
+        s_td = np.fft.fftshift(np.fft.ifft(ntwk.s[:, 0, 0]))
+        lo, hi = center_idx + 20 - 14, center_idx + 20 + 14
+        reference_td = np.zeros(npoints, dtype=complex)
+        reference_td[lo:hi + 1] = s_td[lo:hi + 1]
+        reference = np.fft.fft(np.fft.ifftshift(reference_td))
+
+        for unit in ('s', 'ns', 'ps'):
+            np.testing.assert_array_equal(
+                gated[unit].s[:, 0, 0], reference,
+                err_msg=f"auto-gate with t_unit='{unit}' does not match the hand-built gate")
+
+        # mixed case: one bound comes from the caller in t_unit, the other is detected
+        per_second = {'s': 1.0, 'ns': 1e9, 'ps': 1e12}
+        for unit, factor in per_second.items():
+            for given in ({'center': 20 * dt * factor}, {'span': 28 * dt * factor}):
+                mixed = ntwk.time_gate(window='boxcar', fft_window=None, t_unit=unit, **given)
+                np.testing.assert_array_equal(
+                    mixed.s[:, 0, 0], reference,
+                    err_msg=f"t_unit='{unit}' with {given} does not match the hand-built gate")
 
     def test_lpi(self):
         """Test low pass impulse response against data generated with METAS VNA Tools."""
@@ -581,6 +738,38 @@ class NetworkTestCase(unittest.TestCase):
             self.assertTrue(np.allclose(self.DUT2.z0[:, i:j], self.l2.z0)) # check z0
         self.assertTrue(np.all(self.DUT2.port_modes == np.array(['S']*8))) # check port mode
 
+    def test_concat_ports_port_names(self):
+        """port_names must cover all ports of the concatenated network.
+
+        They used to be copied from the first network only, which raised an
+        IndexError for port_order='second' and gave a too short list otherwise.
+        """
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+
+        def two_port(prefix, named=True):
+            ntwk = rf.Network(frequency=freq, s=self.rng.random((1, 2, 2)), name=prefix)
+            if named:
+                ntwk.port_names = [f'{prefix}0', f'{prefix}1']
+            return ntwk
+
+        a, b = two_port('a'), two_port('b')
+        # 'first' is front-to-back, 'second' left-to-right, see the diagrams in
+        # concat_ports. The names must follow the s-parameters either way.
+        self.assertEqual(concat_ports([a, b], port_order='first').port_names,
+                         ['a0', 'a1', 'b0', 'b1'])
+        self.assertEqual(concat_ports([a, b], port_order='second').port_names,
+                         ['a0', 'b0', 'a1', 'b1'])
+        self.assertEqual(concat_ports([a, b, two_port('c'), two_port('d')],
+                                      port_order='first').port_names,
+                         ['a0', 'a1', 'b0', 'b1', 'c0', 'c1', 'd0', 'd1'])
+
+        # names are created for the network which doesn't have them
+        self.assertEqual(concat_ports([a, two_port('b', named=False)],
+                                      port_order='first').port_names,
+                         ['a0', 'a1', '0', '1'])
+        self.assertIsNone(concat_ports([two_port('a', named=False),
+                                        two_port('b', named=False)]).port_names)
+
     def test_connect(self):
         self.assertEqual(connect(self.ntwk1, 1, self.ntwk2, 0) , \
             self.ntwk3)
@@ -589,8 +778,22 @@ class NetworkTestCase(unittest.TestCase):
         xformer.frequency=rf.Frequency(1, 1, 1, unit='GHz')
         xformer.s = ((0,1),(1,0))  # connects thru
         xformer.z0 = (50,25)  # transforms 50 ohm to 25 ohm
+        xformer.port_names = ['50ohm', '25ohm']
         c = connect(xformer,0,xformer,1)  # connect 50 ohm port to 25 ohm port
         self.assertTrue(np.all(np.abs(c.s-rf.network.impedance_mismatch(50, 25)) < 1e-6))
+        # the surviving ports are the 25 ohm port of the first xformer and the
+        # 50 ohm port of the second one, in that order.
+        np.testing.assert_allclose(c.z0, np.array([[25, 50]]))
+        self.assertEqual(c.port_names, ['25ohm', '50ohm'])
+
+        xformer_flip = xformer.copy()
+        xformer_flip.flip()
+
+        # Test that cascade and connect agree
+        c2 = xformer_flip ** xformer_flip
+        np.testing.assert_allclose(c.s, c2.s)
+        np.testing.assert_allclose(c.z0, c2.z0)
+        self.assertEqual(c.port_names, c2.port_names)
 
     def test_connect_nport_2port(self):
         freq = rf.Frequency(1, 10, npoints=10, unit='GHz')
@@ -611,12 +814,435 @@ class NetworkTestCase(unittest.TestCase):
             # Connect the line to each port and check for port impedance
             for port in range(nport_portnum):
                 nport_line = connect(nport, port, line, 0)
-                z0_expected = nport.z0
-                z0_expected[:,port] = line.z0[:,1]
+                if nport_portnum > 2:
+                    # the connected port keeps its index
+                    z0_expected = nport.z0.copy()
+                    z0_expected[:,port] = line.z0[:,1]
+                else:
+                    # for one- and two-port networks the s-parameters are not
+                    # reordered: the remaining ports of the first network come
+                    # first, followed by the remaining port of the line
+                    z0_expected = np.hstack(
+                        (np.delete(nport.z0, port, axis=1), line.z0[:, [1]]))
                 np.testing.assert_allclose(
                         nport_line.z0,
                         z0_expected
                     )
+
+    def test_connect_2port_2port_z0_and_port_names(self):
+        """Test correct ordering of z0 and port_names.
+
+        Check that connect matches Circuit.
+        """
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+        med = DefinedGammaZ0(freq, z0=50)
+
+        # Two passive asymmetric two-ports
+        ntwk_a = med.attenuator(-3) ** med.shunt_capacitor(1e-12) ** med.line(30, 'deg')
+        ntwk_b = med.line(10, 'deg') ** med.shunt_inductor(2e-9) ** med.attenuator(-6)
+        # Circuit requires named networks
+        ntwk_a.name, ntwk_b.name = 'A', 'B'
+        ntwk_a.port_names, ntwk_b.port_names = ['A0', 'A1'], ['B0', 'B1']
+
+        # Different reference impedances on the two outer ports
+        ntwk_a.renormalize([50, 20])
+        ntwk_b.renormalize([50, 30])
+
+        ntwk_c = connect(ntwk_a, 0, ntwk_b, 0)
+
+        port1 = Circuit.Port(freq, 'A1', z0=20)
+        port2 = Circuit.Port(freq, 'B1', z0=30)
+        reference = Circuit([[(port1, 0), (ntwk_a, 1)],
+                             [(ntwk_a, 0), (ntwk_b, 0)],
+                             [(ntwk_b, 1), (port2, 0)]]).network
+
+        np.testing.assert_allclose(ntwk_c.s, reference.s, atol=1e-12)
+        np.testing.assert_allclose(ntwk_c.z0, reference.z0, atol=1e-12)
+        self.assertEqual(ntwk_c.port_names, ['A1', 'B1'])
+
+        # Renormalize to get port z0 differences to S-parameters
+        renormalized, reference_renormalized = ntwk_c.copy(), reference.copy()
+        renormalized.renormalize(50)
+        reference_renormalized.renormalize(50)
+        np.testing.assert_allclose(renormalized.s, reference_renormalized.s, atol=1e-12)
+
+    def test_connect_port_names_follow_ports(self):
+        """port_names must stay a list and follow the ports through connect()."""
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+
+        def nport(nports, prefix, z0):
+            ntwk = rf.Network(frequency=freq, z0=z0, name=prefix,
+                              s=self.rng.random((1, nports, nports)))
+            ntwk.port_names = [f'{prefix}{i}' for i in range(nports)]
+            return ntwk
+
+        ntwk_a, ntwk_b = nport(3, 'a', 50), nport(3, 'b', 50)
+        ntwk_c = connect(ntwk_a, 1, ntwk_b, 0)
+        self.assertIsInstance(ntwk_c.port_names, list)
+        self.assertEqual(ntwk_c.port_names, ['a0', 'a2', 'b1', 'b2'])
+        # Name based indexing must work on the result
+        ntwk_c['a0', 'b2']
+        self.assertEqual(ntwk_c.subnetwork([0, 2]).port_names, ['a0', 'b1'])
+
+        # Connecting a 2-port to an N-port. The remaining port of the 2-port
+        # takes over the index of the connected port for every port index
+        for port in range(4):
+            ntwk_a, ntwk_b = nport(4, 'a', 50), nport(2, 'b', 50)
+            ntwk_c = connect(ntwk_a, ntwk_a.port_names.index(f'a{port}'), ntwk_b, 0)
+            expected = [f'a{i}' for i in range(4)]
+            expected[port] = 'b1'
+            self.assertEqual(ntwk_c.port_names, expected)
+
+    def test_port_names_are_kept(self):
+        """Operations which don't change the ports must keep their names."""
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+
+        def ntwk(nports, prefix, port_names=True, frequency=freq):
+            n = rf.Network(frequency=frequency, name=prefix, z0=50,
+                           s=self.rng.random((frequency.npoints, nports, nports)))
+            if port_names:
+                n.port_names = [f'{prefix}{i}' for i in range(nports)]
+            return n
+
+        # stitch only concatenates the frequency axis, the ports stay the same
+        two_port = ntwk(2, 'a')
+        stitched = stitch(two_port, ntwk(2, 'a', frequency=rf.Frequency(4, 6, 5, unit='GHz')))
+        self.assertEqual(stitched.port_names, ['a0', 'a1'])
+        self.assertIsNone(stitch(ntwk(2, 'u', port_names=False),
+                                 ntwk(2, 'v', port_names=False,
+                                      frequency=rf.Frequency(4, 6, 5, unit='GHz'))).port_names)
+
+        # two_port_reflect used to keep the single name of the first one-port,
+        # which left a two-port with one port name
+        short, open_ = ntwk(1, 'short'), ntwk(1, 'open')
+        reflect = two_port_reflect(short, open_)
+        self.assertEqual(reflect.port_names, ['short0', 'open0'])
+        reflect['short0', 'open0']  # name based indexing must work
+        # a name is created for the one-port which doesn't have one
+        self.assertEqual(two_port_reflect(short, ntwk(1, 'x', port_names=False)).port_names,
+                         ['short0', '1'])
+        self.assertEqual(two_port_reflect(ntwk(1, 'x', port_names=False), open_).port_names,
+                         ['0', 'open0'])
+        self.assertIsNone(two_port_reflect(ntwk(1, 'x', port_names=False),
+                                           ntwk(1, 'y', port_names=False)).port_names)
+
+        # twoport_to_nport keeps track of where the two-port's ports ended up
+        dut = rf.Network(frequency=freq, name='dut', z0=[10, 20],
+                         s=self.rng.random((freq.npoints, 2, 2)))
+        dut.port_names = ['in', 'out']
+        nport = twoport_to_nport(dut, 3, 1, nports=4)
+        self.assertEqual(nport.port_names, ['0', 'out', '2', 'in'])
+        # the names follow the ports, ie. the z0 of the two-port
+        np.testing.assert_allclose(nport.z0[:, 3], dut.z0[:, 0])
+        np.testing.assert_allclose(nport.z0[:, 1], dut.z0[:, 1])
+        self.assertIsNone(twoport_to_nport(ntwk(2, 'u', port_names=False),
+                                           0, 1, nports=3).port_names)
+
+    def test_port_names_length_is_checked(self):
+        """There must be a name for every port, or no names at all."""
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+        two_port = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)))
+
+        # the constructor names the ports as well
+        named = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)),
+                           port_names=['in', 'out'])
+        self.assertEqual(named.port_names, ['in', 'out'])
+        with self.assertRaises(ValueError):
+            rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)),
+                       port_names=['in'])
+
+        with self.assertRaises(ValueError):
+            two_port.port_names = ['only_one']
+        with self.assertRaises(ValueError):
+            two_port.port_names = ['a', 'b', 'c']
+        self.assertIsNone(two_port.port_names)
+
+        # names are dropped when the ports they describe are gone
+        named.s = self.rng.random((5, 3, 3))
+        self.assertIsNone(named.port_names)
+
+        # copy_from sets the s-parameters directly, the names must follow the
+        # ports it copies instead of being left over from the previous ones
+        three_port = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 3, 3)),
+                                port_names=['a', 'b', 'c'])
+        target = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)),
+                            port_names=['in', 'out'])
+        target.copy_from(three_port)
+        self.assertEqual(target.port_names, ['a', 'b', 'c'])
+        target.copy_from(rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2))))
+        self.assertIsNone(target.port_names)
+
+    def test_port_names_pickle_roundtrip(self):
+        """Reading a pickled Network must keep the names of its ports."""
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+        ntwk = rf.Network(frequency=freq, name='p', z0=50,
+                          s=self.rng.random((5, 2, 2)), port_names=['in', 'out'])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, 'p.ntwk')
+            ntwk.write(path)
+            # rf.Network(file) goes through copy_from, which used to drop them
+            self.assertEqual(rf.Network(path).port_names, ['in', 'out'])
+
+    def test_port_names_are_dropped(self):
+        """Operations which leave different ports must not keep their names."""
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+        two_port = rf.Network(frequency=freq, name='a', z0=[10, 20],
+                              s=self.rng.random((5, 2, 2)), port_names=['in', 'out'])
+
+        # a transmission coefficient is a one-port which is neither of the
+        # ports it is measured between
+        self.assertIsNone(two_port.s21.port_names)
+        self.assertIsNone(two_port.s2_1.port_names)
+        self.assertIsNone(two_port.nonreciprocity(1, 2).port_names)
+        self.assertIsNone(two_port['in', 'out'].port_names)
+
+        # a reflection coefficient is the port it is measured at, it keeps
+        # the name of that port
+        self.assertEqual(two_port.s11.port_names, ['in'])
+        self.assertEqual(two_port.s22.port_names, ['out'])
+        self.assertEqual(two_port.s2_2.port_names, ['out'])
+        self.assertEqual(two_port['in', 'in'].port_names, ['in'])
+        # the name follows the port, ie. its z0
+        np.testing.assert_allclose(two_port.s22.z0[:, 0], two_port.z0[:, 1])
+        # a network without names stays without names
+        unnamed = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)))
+        self.assertIsNone(unnamed.s11.port_names)
+
+        # one_port_2_two_port synthesizes a second port there is no name for
+        one_port = rf.Network(frequency=freq, name='o', z0=50,
+                              s=self.rng.random((5, 1, 1)), port_names=['refl'])
+        self.assertIsNone(one_port_2_two_port(one_port).port_names)
+
+    def test_inv_port_names(self):
+        """inv flips the ports, the names must follow like z0 does."""
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+        two_port = rf.Network(frequency=freq, name='a', z0=[10, 20],
+                              s=self.rng.random((5, 2, 2)), port_names=['in', 'out'])
+
+        inverse = two_port.inv
+        self.assertEqual(inverse.port_names, ['out', 'in'])
+        # the names describe the same ports as z0 does
+        np.testing.assert_allclose(inverse.z0[:, 0], two_port.z0[:, 1])
+        np.testing.assert_allclose(inverse.z0[:, 1], two_port.z0[:, 0])
+
+        four_port = rf.Network(frequency=freq, name='b', z0=[10, 20, 30, 40],
+                               s=self.rng.random((5, 4, 4)),
+                               port_names=['a', 'b', 'c', 'd'])
+        self.assertEqual(four_port.inv.port_names, ['c', 'd', 'a', 'b'])
+
+        unnamed = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)))
+        self.assertIsNone(unnamed.inv.port_names)
+
+    def test_delay_port_names(self):
+        """delay() extends a port, it stays the same port and keeps its name.
+        """
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+
+        def nport(nports):
+            z0 = [10 * (i + 1) for i in range(nports)]
+            return rf.Network(frequency=freq, name='a', z0=z0,
+                              s=self.rng.random((5, nports, nports)),
+                              port_names=[f'p{i}' for i in range(nports)])
+
+        # delaying any port of a network leaves the ports as they were
+        four_port = nport(4)
+        for port in range(4):
+            delayed = four_port.delay(1, 'ns', port=port)
+            self.assertEqual(delayed.port_names, ['p0', 'p1', 'p2', 'p3'])
+            np.testing.assert_allclose(delayed.z0, four_port.z0)
+
+        # a name may be used instead of the index, and picks the same port
+        self.assertEqual(four_port.delay(1, 'ns', port='p2'),
+                         four_port.delay(1, 'ns', port=2))
+        with self.assertRaises(KeyError):
+            four_port.delay(1, 'ns', port='nope')
+
+        # whichever way delay() orders the ports of a two-port, the names have
+        # to describe the same ports z0 does
+        two_port = nport(2)
+        for port in range(2):
+            delayed = two_port.delay(90, 'deg', port=port)
+            self.assertEqual([dict(zip(two_port.z0[0].real, two_port.port_names))[z]
+                              for z in delayed.z0[0].real],
+                             delayed.port_names)
+
+        # a network without names stays without names
+        unnamed = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)))
+        self.assertIsNone(unnamed.delay(1, 'ns').port_names)
+        # d == 0 is a no-op which returns the network itself
+        self.assertIs(two_port.delay(0, 'ns'), two_port)
+
+    def test_nonreciprocity_by_port_name(self):
+        """nonreciprocity picks a pair of ports, which can be given by name."""
+        freq = rf.Frequency(1, 3, 5, unit='GHz')
+        three_port = rf.Network(frequency=freq, name='a', z0=[10, 20, 30],
+                                s=self.rng.random((5, 3, 3)),
+                                port_names=['in', 'out', 'iso'])
+
+        # the s{m}_{n} attributes are one-based, a name means the same port
+        self.assertEqual(three_port.nonreciprocity('in', 'out'),
+                         three_port.nonreciprocity(1, 2))
+        self.assertEqual(three_port.nonreciprocity('out', 'iso'),
+                         three_port.nonreciprocity(2, 3))
+        self.assertEqual(three_port.nonreciprocity('in', 'iso', normalize=True),
+                         three_port.nonreciprocity(1, 3, normalize=True))
+        # the result is a pair of ports, not any single one of them
+        self.assertIsNone(three_port.nonreciprocity('in', 'out').port_names)
+
+        # one-based indices. 0 is not a valid port.
+        for m, n in [(0, 1), (1, 0), (0, 0), (4, 1), (1, 4), (-1, 1)]:
+            with self.assertRaises(ValueError):
+                three_port.nonreciprocity(m, n)
+
+        with self.assertRaises(KeyError):
+            three_port.nonreciprocity('nope', 'out')
+        unnamed = rf.Network(frequency=freq, z0=50, s=self.rng.random((5, 2, 2)))
+        with self.assertRaises(ValueError):
+            unnamed.nonreciprocity('a', 'b')
+
+    def test_duplicate_port_names(self):
+        """Duplicated port names are allowed, but can't be used to address a port.
+
+        Touchstone files may name several ports the same, and connect() creates
+        duplicates when it concatenates the names of two networks. Everything
+        which works on port indices must keep working, while looking a port up
+        by an ambiguous name raises instead of silently returning the first one.
+        """
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+        ntwk = rf.Network(frequency=freq, name='n', z0=[1, 2, 3],
+                          s=self.rng.random((1, 3, 3)))
+        ntwk.port_names = ['a', 'b', 'a']
+
+        # index based operations are unaffected
+        self.assertEqual(ntwk.subnetwork([2, 1]).port_names, ['a', 'b'])
+        self.assertEqual(ntwk.renumbered([0, 2], [2, 0]).port_names, ['a', 'b', 'a'])
+        np.testing.assert_allclose(ntwk[1, 3].s[:, 0, 0], ntwk.s[:, 0, 2])
+
+        # an unambiguous name still resolves
+        np.testing.assert_allclose(ntwk['b', 'b'].s[:, 0, 0], ntwk.s[:, 1, 1])
+
+        # an ambiguous one used to silently resolve to the first match
+        with self.assertRaises(ValueError):
+            ntwk['a', 'b']
+        with self.assertRaises(ValueError):
+            connect(ntwk, 'a', ntwk.copy(), 'b')
+        with self.assertRaises(ValueError):
+            ntwk.subnetwork(['a'])
+
+        # connect creates duplicates out of networks which have unique names
+        def two_port(name):
+            n = rf.Network(frequency=freq, name=name, z0=50,
+                           s=self.rng.random((1, 2, 2)))
+            n.port_names = ['in', 'out']
+            return n
+        self.assertEqual(connect(two_port('a'), 1, two_port('b'), 1).port_names,
+                         ['in', 'in'])
+
+    def test_connect_by_port_name(self):
+        """Ports can be given by name instead of by index."""
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+
+        def nport(nports, prefix):
+            ntwk = rf.Network(frequency=freq, name=prefix,
+                              z0=np.arange(start=1, stop=nports + 1),
+                              s=self.rng.random((1, nports, nports)))
+            ntwk.port_names = [f'{prefix}{i}' for i in range(nports)]
+            return ntwk
+
+        ntwk_a, ntwk_b = nport(4, 'a'), nport(3, 'b')
+
+        # a name is equivalent to the index of that port, for every port and
+        # not just the first one. Names and indices can be mixed.
+        for k in range(ntwk_a.nports):
+            for l in range(ntwk_b.nports):
+                by_index = connect(ntwk_a, k, ntwk_b, l)
+                for by_name in (connect(ntwk_a, f'a{k}', ntwk_b, f'b{l}'),
+                                connect(ntwk_a, f'a{k}', ntwk_b, l),
+                                connect(ntwk_a, k, ntwk_b, f'b{l}')):
+                    self.assertEqual(by_name, by_index)
+                    self.assertEqual(by_name.port_names, by_index.port_names)
+
+        # more than one port at a time, and innerconnect
+        self.assertEqual(connect(ntwk_a, 'a1', ntwk_b, 'b0', num=2),
+                         connect(ntwk_a, 1, ntwk_b, 0, num=2))
+        self.assertEqual(innerconnect(ntwk_a, 'a0', 'a3').port_names, ['a1', 'a2'])
+
+        with self.assertRaises(KeyError):  # unknown name
+            connect(ntwk_a, 'nope', ntwk_b, 0)
+        with self.assertRaises(ValueError):  # network without port names
+            connect(rf.Network(frequency=freq, s=self.rng.random((1, 2, 2))), 'x', ntwk_b, 0)
+        ambiguous = nport(3, 'c')
+        ambiguous.port_names = ['p', 'p', 'r']
+        with self.assertRaises(ValueError):  # the same name twice
+            connect(ambiguous, 'p', ntwk_b, 0)
+
+    def test_parallelconnect_by_port_name(self):
+        """parallelconnect takes port names too, and keeps the port names."""
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+
+        def nport(nports, prefix, named=True):
+            ntwk = rf.Network(frequency=freq, name=prefix, z0=50,
+                              s=self.rng.random((1, nports, nports)))
+            if named:
+                ntwk.port_names = [f'{prefix}{i}' for i in range(nports)]
+            return ntwk
+
+        ntwk_a, ntwk_b, ntwk_c = nport(2, 'a'), nport(2, 'b'), nport(4, 'c')
+
+        by_index = parallelconnect([ntwk_a, ntwk_b, ntwk_c], [1, 1, 0])
+        by_name = parallelconnect([ntwk_a, ntwk_b, ntwk_c], ['a1', 'b1', 'c0'])
+        self.assertEqual(by_name, by_index)
+        # the remaining ports keep their names, in the order of the inputs
+        self.assertEqual(by_index.port_names, ['a0', 'b0', 'c1', 'c2', 'c3'])
+        self.assertEqual(by_name.port_names, by_index.port_names)
+
+        # a sequence of ports of a single network, ie. an innerconnect
+        self.assertEqual(parallelconnect(ntwk_c, [['c1', 'c3']]).port_names, ['c0', 'c2'])
+
+        # names are created for networks which don't have any
+        self.assertEqual(parallelconnect([ntwk_a, nport(2, 'b', named=False)],
+                                         ['a1', 0]).port_names, ['a0', '1'])
+        self.assertIsNone(parallelconnect([nport(2, 'a', named=False),
+                                           nport(2, 'b', named=False)], [1, 0]).port_names)
+
+        with self.assertRaises(KeyError):
+            parallelconnect([ntwk_a, ntwk_b], ['nope', 0])
+
+    def test_subnetwork_renumber_by_port_name(self):
+        """subnetwork and renumber take port names too."""
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+
+        base = rf.Network(frequency=freq, name='n', z0=[1, 2, 3, 4],
+                          s=self.rng.random((1, 4, 4)))
+        base.port_names = ['in', 'out', 'cpl', 'iso']
+
+        def nport():
+            return base.copy()
+
+        ntwk = nport()
+        self.assertEqual(ntwk.subnetwork(['cpl', 'in']), ntwk.subnetwork([2, 0]))
+        self.assertEqual(ntwk.subnetwork(['cpl', 'in']).port_names, ['cpl', 'in'])
+        self.assertEqual(ntwk.subnetwork(['cpl', 0]).port_names, ['cpl', 'in'])  # mixed
+        np.testing.assert_allclose(ntwk.subnetwork(['cpl', 'in']).z0, [[3, 1]])
+
+        # a name in to_ports refers to the port which currently has that name,
+        # so this swaps the two ports
+        by_name, by_index = nport(), nport()
+        by_name.renumber(['in', 'out'], ['out', 'in'])
+        by_index.renumber([0, 1], [1, 0])
+        self.assertEqual(by_name, by_index)
+        self.assertEqual(by_name.port_names, by_index.port_names)
+        self.assertEqual(by_name.port_names, ['out', 'in', 'cpl', 'iso'])
+        np.testing.assert_allclose(by_name.z0, [[2, 1, 3, 4]])
+
+        self.assertEqual(nport().renumbered(['iso', 'in'], ['in', 'iso']).port_names,
+                         nport().renumbered([3, 0], [0, 3]).port_names)
+
+        with self.assertRaises(KeyError):
+            nport().renumber(['in', 'nope'], [1, 0])
+        with self.assertRaises(KeyError):
+            nport().subnetwork(['nope'])
 
     def test_connect_no_frequency(self):
         """ Connecting 2 networks defined without frequency returns Error
@@ -747,10 +1373,11 @@ class NetworkTestCase(unittest.TestCase):
         np.testing.assert_almost_equal(ntwk1.z0[0], [10, 3, 4])
         self.assertTrue(ntwk1.port_names == ["a", "2", "3"])
 
-        # this removes port_names from splitter
+        # the other way around keeps port_names from splitter as well and
+        # provides port_names for thru
         ntwk2 = connect(self.thru, 2, self.splitter, 0, 2)
         np.testing.assert_almost_equal(ntwk2.z0[0], [1, 2, 30])
-        self.assertTrue(ntwk2.port_names is None)
+        self.assertTrue(ntwk2.port_names == ["0", "1", "c"])
 
     def test_interconnect_complex_ports(self):
         """ Test that connecting two complex ports in a network
@@ -773,6 +1400,58 @@ class NetworkTestCase(unittest.TestCase):
                 np.testing.assert_almost_equal(net.s, net[0].s)
                 self.assertTrue((net.z0 == net[0].z0).all())
                 self.assertTrue(net.s_def != net[0].s_def)
+
+    def test_innerconnect_preserves_s_def(self):
+        """ Test that innerconnect() returns a Network with the same s_def as
+        the one it was given, and that the returned s-parameters are expressed
+        in that definition.
+
+        The network is a 4-port made of two uncoupled 2-port blocks: ports 0
+        and 1 carry block P, ports 2 and 3 carry block Q, and there is no
+        coupling between the blocks. Connecting ports 0 and 1 together cannot
+        change block Q, so the result must be block Q on the same reference
+        impedance, in the same s_def. That reference is built independently of
+        the connection code.
+
+        Both blocks are passive and reciprocal by construction: Z is symmetric
+        and Re(Z) is positive definite.
+        """
+        zp = np.array([[60.0 + 20.0j, 25.0 - 10.0j],
+                       [25.0 - 10.0j, 80.0 + 5.0j]])
+        zq = np.array([[45.0 - 15.0j, 30.0 + 12.0j],
+                       [30.0 + 12.0j, 70.0 + 25.0j]])
+        z0 = 50.0 + 30.0j
+
+        for blk in (zp, zq):
+            self.assertTrue(np.all(np.linalg.eigvalsh(blk.real) > 0))
+
+        z4 = np.zeros((1, 4, 4), dtype=complex)
+        z4[0, 0:2, 0:2] = zp
+        z4[0, 2:4, 2:4] = zq
+
+        ntwk = rf.Network(s=np.zeros((1, 4, 4)), f=1, z0=z0, s_def='power')
+        ntwk.z = z4
+        ref = rf.Network(s=np.zeros((1, 2, 2)), f=1, z0=z0, s_def='power')
+        ref.z = zq.reshape(1, 2, 2)
+
+        # Tolerance, fixed before the run from the data type and the operation
+        # count, and not adjusted afterwards. complex128 unit roundoff is
+        # u = 2**-53. The reference and the result are separated by k = 14
+        # elementary n x n matrix operations: z2s on each side (2 each), the
+        # power->pseudo and pseudo->power renormalizations inside innerconnect
+        # (4 each), and the connection itself (2). Each carries a relative
+        # error of order n*u amplified by the condition number of the operand
+        # that is inverted, and a factor 10 covers the LU growth factor:
+        #     atol = 10 * k * n * kappa * u
+        u = 2.0 ** -53
+        kappa = float(np.linalg.cond(z4[0] + z0 * np.eye(4)))
+        self.assertLess(kappa, 5.0)
+        atol = 10 * 14 * 4 * kappa * u
+
+        result = rf.network.innerconnect(ntwk, 0, 1)
+
+        np.testing.assert_allclose(result.s, ref.s, rtol=0, atol=atol)
+        self.assertEqual(result.s_def, 'power')
 
     def test_parallelconnect(self):
         # Create 2 network with 2 ports
@@ -1020,6 +1699,28 @@ class NetworkTestCase(unittest.TestCase):
                 ) < 1e-9
             )
         )
+
+    def test_group_delay_nonuniform(self):
+        f_ghz = np.array([1., 2., 4., 7., 11.])
+        factors = np.array([[1., 1.5], [1.5, 2.]])
+        phase = -0.02 * f_ghz[:, None, None] ** 2 * factors
+        ntwk = rf.Network(
+            frequency=rf.Frequency.from_f(f_ghz, unit="GHz"),
+            s=np.exp(1j * phase),
+        )
+        expected = 0.04 * f_ghz[:, None, None] * factors / (2 * np.pi * 1e9)
+        np.testing.assert_allclose(ntwk.group_delay[1:-1], expected[1:-1], rtol=1e-12, atol=1e-24)
+        for edge, pair in [(0, [0, 1]), (-1, [-2, -1])]:
+            slope = -np.diff(phase[pair], axis=0)[0] / np.diff(ntwk.frequency.w[pair])[0]
+            np.testing.assert_allclose(ntwk.group_delay[edge], slope, rtol=1e-12, atol=1e-24)
+
+    def test_group_delay_linear_phase(self):
+        for frequencies in [[1., 2.], [1., 2., 3., 4.], [1., 2., 4., 7., 11.]]:
+            with self.subTest(frequencies=frequencies):
+                freq = rf.Frequency.from_f(frequencies, unit="GHz")
+                delay = 20e-12
+                ntwk = rf.Network(frequency=freq, s=np.exp(-1j * delay * freq.w))
+                np.testing.assert_allclose(ntwk.group_delay, delay, rtol=1e-12, atol=1e-24)
 
     def test_connect_multiports(self):
         a = rf.Network()
@@ -1311,6 +2012,58 @@ class NetworkTestCase(unittest.TestCase):
             np.testing.assert_allclose(ntwk.s_power, s_power)
             np.testing.assert_allclose(ntwk.s_pseudo, s_pseudo)
 
+    def test_abcd_h_g_s_def(self):
+        """
+        a, h and g must follow the network s_def for complex, unequal z0 and
+        a non-reciprocal Z, checked against port voltage/current relations.
+        """
+        freq = Frequency(1, 1, 1, 'GHz')
+        z0 = np.array([[50 + 15j, 75 - 12j]])
+        Z = np.array([[[80 + 10j, 12 + 4j], [9 - 3j, 60 + 7j]]])
+        z11, z12, z21, z22 = Z[0].ravel()
+
+        # V1 = z11 I1 + z12 I2, V2 = z21 I1 + z22 I2, ABCD uses I_out = -I2
+        a_ref = np.array([[[z11 / z21, (z11 * z22 - z12 * z21) / z21], [1 / z21, z22 / z21]]])
+        # h: (V1, I2) = h (I1, V2), g: (I1, V2) = g (V1, I2)
+        h_ref = np.array([[[(z11 * z22 - z12 * z21) / z22, z12 / z22], [-z21 / z22, 1 / z22]]])
+        g_ref = np.linalg.inv(h_ref)
+
+        for s_def in S_DEFINITIONS:
+            ntwk = rf.Network(frequency=freq, z=Z, z0=z0, s_def=s_def)
+            np.testing.assert_allclose(ntwk.a, a_ref)
+            np.testing.assert_allclose(ntwk.h, h_ref)
+            np.testing.assert_allclose(ntwk.g, g_ref)
+            np.testing.assert_allclose(s2a(ntwk.s, z0, s_def), a_ref)
+            np.testing.assert_allclose(s2h(ntwk.s, z0, s_def), h_ref)
+            np.testing.assert_allclose(s2g(ntwk.s, z0, s_def), g_ref)
+            for ref, to_s in ((a_ref, a2s), (h_ref, h2s), (g_ref, g2s)):
+                np.testing.assert_allclose(to_s(ref, z0, s_def), ntwk.s)
+
+            for name, ref in (('a', a_ref), ('h', h_ref), ('g', g_ref)):
+                other = rf.Network(frequency=freq, s=np.zeros((1, 2, 2)), z0=z0, s_def=s_def)
+                setattr(other, name, ref)
+                np.testing.assert_allclose(other.z, Z)
+
+    def test_abcd_s_def_ideal_thru(self):
+        """ABCD of an ideal thru has a singular Z but must convert for every s_def."""
+        freq = Frequency(1, 1, 1, 'GHz')
+        z0 = np.array([[50 + 15j, 75 - 12j]])
+        thru = np.eye(2, dtype=complex)[None]
+        for s_def in S_DEFINITIONS:
+            ntwk = rf.Network(frequency=freq, s=np.zeros((1, 2, 2)), z0=z0, s_def=s_def)
+            ntwk.a = thru
+            self.assertTrue(np.isfinite(ntwk.s).all())
+            np.testing.assert_allclose(ntwk.a, thru, atol=1e-12)
+
+    def test_real_s_def_conversion_with_complex_z0(self):
+        """Real-valued through data must retain complex wave coefficients."""
+        s = np.array([[[0., 1.], [1., 0.]]])
+        z0 = 3 + 4j
+        power = np.array([[[4j / z0, 3 / z0], [3 / z0, 4j / z0]]])
+        for s_def in ('pseudo', 'traveling'):
+            np.testing.assert_allclose(s2s(s, z0, 'power', s_def), power)
+            np.testing.assert_allclose(s2a(s, z0, s_def), np.eye(2)[None], atol=1e-12)
+
     def test_sparam_conversion_with_complex_char_impedance(self):
         """
         Renormalize a 2-port network wrt to complex characteristic impedances
@@ -1395,7 +2148,6 @@ class NetworkTestCase(unittest.TestCase):
         Open a Touchstone generated by HFSS with the power-wave definition.
         """
         pwfile = 'hfss_oneport_powerwave.s1p'
-        pwfile_skrf = 'tmp_skrf_oneport_powerwave.s1p'
 
         # s_def must be explicitly passed as 'power',
         # otherwise 'traveling' would have been assumed (being default HFSS setting)
@@ -1406,8 +2158,10 @@ class NetworkTestCase(unittest.TestCase):
         self.assertEqual(ntwk_orig.s_def, 'power')
 
         # write Touchstone file and read it. Results should be the same
-        ntwk_orig.write_touchstone(os.path.join(self.test_dir, pwfile_skrf), write_z0=True, form='RI')
-        ntwk_skrf = rf.Network(os.path.join(self.test_dir, pwfile_skrf))
+        with tempfile.TemporaryDirectory() as tempdir:
+            pwfile_skrf = os.path.join(tempdir, 'skrf_oneport_powerwave.s1p')
+            ntwk_orig.write_touchstone(pwfile_skrf, write_z0=True, form='RI')
+            ntwk_skrf = rf.Network(pwfile_skrf)
 
         # check if the s_def could be correctly recovered from scikit-rf's Touchstone file
         self.assertTrue(ntwk_orig.s_def == ntwk_skrf.s_def)
@@ -1573,6 +2327,17 @@ class NetworkTestCase(unittest.TestCase):
         interp = net.interpolate(rf.Frequency(0, 4, 5, unit="Hz"), kind="linear")
         assert np.allclose(interp.s[2], 5.0)
 
+    def test_interpolate_after_default_unit_changes(self):
+        with patch.object(rf.constants, "FREQ_UNIT_DEFAULT", "GHz"):
+            net = rf.Network(f=[1, 2, 3], f_unit="GHz", s=[0.2, 0.4, 0.6])
+        with patch.object(rf.constants, "FREQ_UNIT_DEFAULT", "THz"):
+            interpolated = net.interpolate(5)
+
+        np.testing.assert_allclose(interpolated.f, np.linspace(1, 3, 5) * 1e9)
+        np.testing.assert_allclose(interpolated.s[:, 0, 0], np.linspace(0.2, 0.6, 5))
+        self.assertEqual(net.frequency.unit, "GHz")
+        np.testing.assert_array_equal(net.f, [1e9, 2e9, 3e9])
+
     def test_interpolate_cubic(self):
         net = rf.Network(f=[0, 1, 3, 4], s=[0,1,9,16], f_unit="Hz")
 
@@ -1719,6 +2484,29 @@ class NetworkTestCase(unittest.TestCase):
         self.assertFalse(y.is_symmetric(n=4))
         return
 
+    def test_passivity(self):
+        # 1-port with complex reflection coefficients across multiple frequencies
+        s = np.array([[[0.3 + 0.4j]], [[-0.6 + 0.8j]], [[0.0]]])
+        ntwk = rf.Network(f=[1, 2, 3], s=s, z0=50)
+        p = ntwk.passivity
+
+        # returns |S11| with shape (nfreqs, 1, 1)
+        self.assertEqual(p.shape, (3, 1, 1))
+        np.testing.assert_allclose(p.real, [[[0.5]], [[1.0]], [[0.0]]])
+        np.testing.assert_allclose(p.imag, 0.0)
+
+        # verify helper function directly
+        np.testing.assert_allclose(rf.network.passivity(s), p)
+
+        # multi-port calculation and return shape remain unchanged
+        s_2port = np.array([[[0.0, 0.5], [0.5, 0.0]]])
+        ntwk_2port = rf.Network(f=[1], s=s_2port, z0=50)
+        p_2port = ntwk_2port.passivity
+        self.assertEqual(p_2port.shape, (1, 2, 2))
+        np.testing.assert_allclose(p_2port.real, [[[0.5, 0.0], [0.0, 0.5]]])
+        np.testing.assert_allclose(p_2port.imag, 0.0)
+        return
+
     def test_is_passive(self):
         a = rf.Network(f=[1],
                        s=[[0, 0.5, 0.5],
@@ -1731,6 +2519,32 @@ class NetworkTestCase(unittest.TestCase):
                           [10, 0]],
                        z0=50)
         self.assertFalse(b.is_passive(), 'A unilateral amplifier is not passive.')
+
+        # matched load (S11 = 0)
+        matched = rf.Network(f=[1], s=[[[0.0]]], z0=50)
+        self.assertTrue(matched.is_passive(), 'A matched load is passive.')
+
+        # ideal open and short circuits (|S11| = 1)
+        open_c = rf.Network(f=[1], s=[[[1.0]]], z0=50)
+        short_c = rf.Network(f=[1], s=[[[-1.0]]], z0=50)
+        self.assertTrue(open_c.is_passive(), 'An ideal open circuit is passive.')
+        self.assertTrue(short_c.is_passive(), 'An ideal short circuit is passive.')
+
+        # one-port with gain (|S11| > 1)
+        gain = rf.Network(f=[1], s=[[[1.1]]], z0=50)
+        self.assertFalse(gain.is_passive(), 'A one-port with gain is not passive.')
+
+        # multi-frequency one-port
+        multi_freq_pass = rf.Network(f=[1, 2, 3], s=[[[0.5]], [[0.9]], [[1.0]]], z0=50)
+        self.assertTrue(multi_freq_pass.is_passive(), 'A multi-frequency passive one-port is passive.')
+        multi_freq_fail = rf.Network(f=[1, 2, 3], s=[[[0.5]], [[1.2]], [[0.8]]], z0=50)
+        self.assertFalse(multi_freq_fail.is_passive(), 'A multi-frequency one-port with violation is not passive.')
+
+        # boundary violation with explicit tolerance
+        s_viol = 1.0 + 1e-4
+        ntwk_viol = rf.Network(f=[1], s=[[[s_viol]]], z0=50)
+        self.assertTrue(ntwk_viol.is_passive(tol=1e-3), 'Boundary violation within tolerance is accepted.')
+        self.assertFalse(ntwk_viol.is_passive(tol=1e-5), 'Boundary violation outside tolerance is rejected.')
         return
 
     def test_is_lossless(self):
@@ -1747,6 +2561,25 @@ class NetworkTestCase(unittest.TestCase):
                        z0=50)
         self.assertTrue(b.is_lossless(), 'This unmatched power divider is lossless.')
         return
+
+    def test_touchstone_noise_uses_configured_unit(self):
+        path = os.path.join(self.test_dir, "ntwk_noise.s2p")
+        with patch.object(rf.constants, "FREQ_UNIT_DEFAULT", None):
+            baseline = rf.Network(path)
+        for default, f_unit, expected in (("MHz", None, "MHz"), ("MHz", "hz", "Hz"), (None, "hz", "Hz")):
+            with self.subTest(default=default, f_unit=f_unit), patch.object(rf.constants, "FREQ_UNIT_DEFAULT", default):
+                loaded = rf.Network(path, f_unit=f_unit)
+                self.assertEqual(loaded.frequency.unit, expected)
+                self.assertEqual(loaded.noise_freq.unit, expected)
+                np.testing.assert_array_equal(loaded.f, baseline.f)
+                np.testing.assert_array_equal(loaded.noise_freq.f, baseline.noise_freq.f)
+                np.testing.assert_allclose(loaded.frequency.f_scaled, baseline.f / loaded.frequency.multiplier)
+                np.testing.assert_allclose(
+                    loaded.noise_freq.f_scaled, baseline.noise_freq.f / loaded.noise_freq.multiplier
+                )
+                np.testing.assert_allclose(loaded.s, baseline.s)
+                np.testing.assert_allclose(loaded.noise, baseline.noise)
+                self.assertEqual(rf.constants.FREQ_UNIT_DEFAULT, default)
 
     def test_noise(self):
         a = self.ntwk_noise
@@ -1797,6 +2630,20 @@ class NetworkTestCase(unittest.TestCase):
 
 
         return
+
+    def test_noise_getitem_index(self):
+        # the noise frequencies are independent of the s-parameter ones
+        ntwk = rf.Network(frequency=Frequency(1, 3, 5, 'GHz'), s=np.full((5, 2, 2), 0.1), z0=50)
+        ntwk.set_noise_a(Frequency(1, 3, 3, 'GHz'), nfmin_db=[1, 1.5, 2], gamma_opt=0.1, rn=10)
+
+        for key in (slice(3, 5), slice(0, 2), slice(None, None, 2)):
+            sub = ntwk[key]
+            self.assertTrue(sub.noisy)
+            np.testing.assert_allclose(sub.nfmin_db, ntwk.nfmin_db[key])
+            np.testing.assert_allclose(sub.rn, ntwk.rn[key])
+
+        # same result as slicing with a string
+        np.testing.assert_allclose(ntwk[3:5].nfmin_db, ntwk['2.5-3GHz'].nfmin_db)
 
     def test_noise_dc_extrapolation(self):
         ntwk = self.ntwk_noise
@@ -1918,6 +2765,47 @@ class NetworkTestCase(unittest.TestCase):
 
             self.assertTrue(np.allclose(ntwk4.s, ntwk4t.s))
             self.assertTrue(np.allclose(ntwk4.z0, ntwk4t.z0))
+
+    def test_se2gmm2se_port_names(self):
+        """The mixed mode ports are named after the pair they are made of.
+
+        The single ended names do not describe the mixed mode ports, so se2gmm
+        renames them, keeping them unique, and gmm2se restores the original ones.
+        """
+        freq = rf.Frequency(1, 1, 1, unit='GHz')
+
+        def ntwk(nports, port_names):
+            n = rf.Network(frequency=freq, s=self.rng.random((1, nports, nports)))
+            n.port_names = port_names
+            return n
+
+        # 2 differential pairs
+        n = ntwk(4, ['in_p', 'in_n', 'out_p', 'out_n'])
+        n.se2gmm(p=2)
+        self.assertEqual(n.port_names, ['d(in_p,in_n)', 'd(out_p,out_n)',
+                                        'c(in_p,in_n)', 'c(out_p,out_n)'])
+        n['d(in_p,in_n)', 'c(out_p,out_n)']  # names stay unique and usable
+        n.gmm2se(p=2)
+        self.assertEqual(n.port_names, ['in_p', 'in_n', 'out_p', 'out_n'])
+
+        # ports which stay single ended keep their name
+        n = ntwk(5, ['a_p', 'a_n', 'b_p', 'b_n', 'gnd'])
+        n.se2gmm(p=2)
+        self.assertEqual(n.port_names, ['d(a_p,a_n)', 'd(b_p,b_n)',
+                                        'c(a_p,a_n)', 'c(b_p,b_n)', 'gnd'])
+        n.gmm2se(p=2)
+        self.assertEqual(n.port_names, ['a_p', 'a_n', 'b_p', 'b_n', 'gnd'])
+
+        # a network without names stays without names
+        n = rf.Network(frequency=freq, s=self.rng.random((1, 4, 4)))
+        n.se2gmm(p=2)
+        self.assertIsNone(n.port_names)
+
+        # names which cannot be restored are dropped instead of being wrong
+        n = ntwk(4, ['a,b', 'c', 'd', 'e'])
+        n.se2gmm(p=2)
+        n.gmm2se(p=2)
+        self.assertIsNone(n.port_names)
 
     def test_se2gmm(self):
         # Test mixed mode conversion of two parallel thrus
@@ -2083,6 +2971,27 @@ class NetworkTestCase(unittest.TestCase):
             ntwk.s99.s[:,0,0]
         )
 
+
+    def test_generate_subnetworks_invalid_port(self):
+        """
+        The s{m}_{n} indices are one-based, an out of range index is not an
+        attribute. 0 used to wrap around to the last port.
+        """
+        ntwk = rf.Network(os.path.join(self.test_dir,'ntwk.s32p'))
+
+        for name in ['s0_1', 's1_0', 's0_0', 's00', 's01', 's10',
+                     's33_1', 's1_33', 's99_99']:
+            with self.assertRaises(AttributeError):
+                getattr(ntwk, name)
+            self.assertFalse(hasattr(ntwk, name))
+
+        # a two port has no third port, whichever way it is spelled
+        two_port = rf.Network(frequency=rf.Frequency(1, 3, 5, unit='GHz'),
+                              z0=50, s=self.rng.random((5, 2, 2)))
+        with self.assertRaises(AttributeError):
+            two_port.s31
+        with self.assertRaises(AttributeError):
+            two_port.s3_1
 
     def test_generate_subnetworks_allports(self):
         """
@@ -2453,6 +3362,90 @@ class NetworkTestCase(unittest.TestCase):
 
                 # Ensure that the resulting networks are equal
                 self.assertEqual(n1, n2)
+
+    def test_cascade_2port_s(self):
+        """Test the two-port fast path cascade_2port_s."""
+        from skrf.network import cascade_2port_s, connect_s
+
+        # 3D arrays (multiple frequencies)
+        s1 = (self.rng.random((10, 2, 2)) + 1j * self.rng.random((10, 2, 2))) * 0.1
+        s2 = (self.rng.random((10, 2, 2)) + 1j * self.rng.random((10, 2, 2))) * 0.1
+
+        res_fast = cascade_2port_s(s1, s2)
+        res_conn = connect_s(s1, 1, s2, 0)
+        np.testing.assert_allclose(res_fast, res_conn)
+
+        # 2D arrays (single frequency point)
+        s1_2d = s1[0]
+        s2_2d = s2[0]
+        res_fast_2d = cascade_2port_s(s1_2d, s2_2d)
+        np.testing.assert_allclose(res_fast_2d, res_conn[0])
+
+    def test_cascade_list_2port(self):
+        """Test cascade_list fast path for 2-port networks."""
+        freq = rf.Frequency(1, 10, 21, unit='GHz')
+        nets = [
+            rf.Network(
+                frequency=freq,
+                s=(self.rng.random((21, 2, 2)) + 1j * self.rng.random((21, 2, 2))) * 0.1,
+                z0=50,
+                name=f"net{i}",
+            )
+            for i in range(5)
+        ]
+
+        # Test against sequential ** cascading
+        res_seq = nets[0] ** nets[1] ** nets[2] ** nets[3] ** nets[4]
+        res_list = rf.network.cascade_list(nets)
+
+        self.assertEqual(res_list, res_seq)
+        np.testing.assert_allclose(res_list.s, res_seq.s)
+        np.testing.assert_allclose(res_list.z0, res_seq.z0)
+
+        # Test port names preservation
+        nets[0].port_names = ['input', 'mid0']
+        nets[-1].port_names = ['mid3', 'output']
+        res_named = rf.network.cascade_list(nets)
+        self.assertEqual(res_named.port_names, ['input', 'output'])
+
+        # Test non-trivial matching z0 across cascade
+        z_stages = [50, 75, 100, 75, 50, 25]
+        z_nets = [
+            rf.Network(
+                frequency=freq,
+                s=(self.rng.random((21, 2, 2)) + 1j * self.rng.random((21, 2, 2))) * 0.1,
+                z0=[z_stages[i], z_stages[i + 1]],
+            )
+            for i in range(5)
+        ]
+        res_z_seq = z_nets[0] ** z_nets[1] ** z_nets[2] ** z_nets[3] ** z_nets[4]
+        res_z_list = rf.network.cascade_list(z_nets)
+        np.testing.assert_allclose(res_z_list.s, res_z_seq.s)
+        np.testing.assert_allclose(res_z_list.z0, res_z_seq.z0)
+        self.assertEqual(res_z_list.z0[0, 0], 50)
+        self.assertEqual(res_z_list.z0[0, 1], 25)
+
+        # Test fallback when internal z0 does not match
+        z_mismatch = [
+            rf.Network(frequency=freq, s=self.rng.random((21, 2, 2)) * 0.1, z0=50),
+            rf.Network(frequency=freq, s=self.rng.random((21, 2, 2)) * 0.1, z0=75),
+        ]
+        res_mismatch_seq = z_mismatch[0] ** z_mismatch[1]
+        res_mismatch_list = rf.network.cascade_list(z_mismatch)
+        np.testing.assert_allclose(res_mismatch_list.s, res_mismatch_seq.s)
+
+        # Test singular case fallback
+        sing_A = np.array([[[0, 1], [1, 1]]], dtype=complex)
+        sing_B = np.array([[[1, 1], [1, 0]]], dtype=complex)
+        sing_netA = rf.Network(frequency=rf.Frequency(1, 1, 1, 'GHz'), s=sing_A, z0=50)
+        sing_netB = rf.Network(frequency=rf.Frequency(1, 1, 1, 'GHz'), s=sing_B, z0=50)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            sing_res = rf.network.cascade_list([sing_netA, sing_netB])
+            self.assertTrue(any(item.category is RuntimeWarning for item in w))
+            sing_seq = sing_netA ** sing_netB
+            np.testing.assert_allclose(sing_res.s, sing_seq.s)
+
 
 
 suite = unittest.TestLoader().loadTestsFromTestCase(NetworkTestCase)

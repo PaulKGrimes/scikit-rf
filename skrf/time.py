@@ -1,7 +1,7 @@
 """
 .. module:: skrf.time
 ========================================
-time (:mod:`skrf.time`)
+:mod:`time <skrf.time>`
 ========================================
 
 Time domain functions
@@ -26,9 +26,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
+import scipy
 from numpy.fft import fft, fftshift, ifft, ifftshift, irfft, rfft
-from scipy import signal
-from scipy.ndimage import convolve1d
 
 from .util import find_nearest_index
 
@@ -103,7 +102,7 @@ def indexes(y: np.ndarray, thres: float = 0.3, min_dist: int = 1) -> np.ndarray:
     # propagate left and right values successively to fill all plateau pixels (0-value)
     zeros, = np.where(dy == 0)
 
-    # check if the singal is totally flat
+    # check if the signal is totally flat
     if len(zeros) == len(y) - 1:
         return np.array([])
 
@@ -228,7 +227,7 @@ def detect_span(ntwk: Network, t_unit: str = "") -> float:
 
     return span / time_lookup_dict[t_unit]
 
-def get_window(window: str | tuple | Callable, Nx: int, **kwargs) -> np.ndarray:
+def get_window(window: str | tuple | Callable, Nx: int, fftbins: bool = True, **kwargs) -> np.ndarray:
     """Calls a custom window function or `scipy.signal.get_window()` depending on the window argument.
 
     Parameters
@@ -238,6 +237,12 @@ def get_window(window: str | tuple | Callable, Nx: int, **kwargs) -> np.ndarray:
         for `scipy.signal.get_window()`.
     Nx : int
         Number of samples
+    fftbins : bool
+        If True (default), create a periodic window, which is symmetric about sample `Nx / 2`.
+        If False, create a symmetric window, which is symmetric about sample `(Nx - 1) / 2`.
+        Only used for string or tuple window specifications, which are passed on to
+        `scipy.signal.get_window()`. Callable windows are called as `window(Nx)` and do not
+        receive this argument.
 
     Returns
     -------
@@ -248,7 +253,7 @@ def get_window(window: str | tuple | Callable, Nx: int, **kwargs) -> np.ndarray:
     if callable(window):
         return window(Nx, **kwargs)
     else:
-        return signal.get_window(window, Nx=Nx, **kwargs)
+        return scipy.signal.get_window(window, Nx=Nx, fftbins=fftbins, **kwargs)
 
 def time_gate(ntwk: Network, start: float = None, stop: float = None, center: float = None, span: float = None,
               mode: str = 'bandpass', window=('kaiser', 6),
@@ -286,7 +291,11 @@ def time_gate(ntwk: Network, start: float = None, stop: float = None, center: fl
     mode : ['bandpass', 'bandstop']
         mode of gate
     window : string, float, or tuple
-        passed to `window` arg of `scipy.signal.get_window()` or callable function
+        passed to `window` arg of `scipy.signal.get_window()` or callable function.
+        String and tuple specifications are requested with `fftbins=False`, so that the
+        time-domain gate is symmetric about its center sample. Callable windows are called
+        as `window(window_width)` and are themselves responsible for returning a symmetric
+        window.
     method : str
         Gating method. There are 3 option: 'convolution', 'fft', 'rfft'.
 
@@ -369,16 +378,23 @@ def time_gate(ntwk: Network, start: float = None, stop: float = None, center: fl
         center = (stop+start)/2.
 
     else:
+        # `t_unit` states the unit of the arguments the caller passed, so `t_mult` may only
+        # be applied to those. The values detected below are read in ns and are converted
+        # with the ns multiplier instead.
+        ns_mult = time_lookup_dict["ns"]
+
         if center is None:
             # they didn't provide center, so find the peak
             n = ntwk.s_time_mag.argmax()
-            center = ntwk.frequency.t_ns[n]
+            center = ntwk.frequency.t_ns[n] * ns_mult
+        else:
+            center *= t_mult
 
         if span is None:
-            span = detect_span(ntwk, t_unit='ns')
+            span = detect_span(ntwk, t_unit='ns') * ns_mult
+        else:
+            span *= t_mult
 
-        center *= t_mult
-        span *= t_mult
         start = center - span / 2.
         stop = center + span / 2.
 
@@ -434,7 +450,11 @@ def time_gate(ntwk: Network, start: float = None, stop: float = None, center: fl
 
     # create gating window
     window_width = abs(stop_idx - start_idx) + 1
-    window = get_window(window, window_width)
+    # The gate multiplies a time vector that is centered on t = 0, so the window has to be symmetric
+    # about its own center sample. A periodic window (the scipy default) is symmetric about sample
+    # `window_width / 2` instead of `(window_width - 1) / 2`, which shifts the gate by half a sample
+    # and lowers its peak below unity.
+    window = get_window(window, window_width, fftbins=False)
 
     # create the gate by padding the window with zeros
     gate = np.zeros_like(t)
@@ -443,7 +463,7 @@ def time_gate(ntwk: Network, start: float = None, stop: float = None, center: fl
     if method == 'convolution':
         # frequency-domain gating
         kernel = fftshift(fft(ifftshift(gate), norm='forward'))
-        ntwk_gated.s[:, 0, 0] = convolve1d(ntwk_gated.s[:, 0, 0], kernel, mode=conv_mode)
+        ntwk_gated.s[:, 0, 0] = scipy.ndimage.convolve1d(ntwk_gated.s[:, 0, 0], kernel, mode=conv_mode)
     elif method == 'fft':
         # time-domain band-pass mode
         s_td = fftshift(ifft(ntwk_gated.s[:, 0, 0]))

@@ -23,8 +23,6 @@ sys.path.insert(0, os.path.abspath('../../'))
 
 import skrf as rf
 
-rf.setup_pylab()
-
 # Add any Sphinx extension module names here, as strings. They can be
 # extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
 # ones.
@@ -41,8 +39,9 @@ extensions = [
     'sphinx.ext.mathjax',
     'sphinx.ext.viewcode',
     'sphinx.ext.intersphinx',
-    'sphinx_rtd_theme',
     'nbsphinx',
+    'sphinx_codeautolink',
+    'sphinx_copybutton',
     #'inheritance_diagram',
     'IPython.sphinxext.ipython_directive',
     'IPython.sphinxext.ipython_console_highlighting',
@@ -67,6 +66,10 @@ nbsphinx_allow_errors = True
 nbsphinx_kernel_name = 'python'
 numpydoc_show_class_members = False
 nbsphinx_timeout = 180
+# Render notebook figures as SVG, so they stay sharp on high-DPI screens
+nbsphinx_execute_arguments = [
+    "--InlineBackend.figure_formats={'svg'}",
+]
 
 # Autodoc settings
 autodoc_typehints = "description"
@@ -98,14 +101,54 @@ pygments_style = 'sphinx'
 # further.  For a list of options available for each theme, see the
 # documentation.
 
-html_theme = "sphinx_rtd_theme"
+html_theme = "shibuya"
+
+html_theme_options = {
+    "accent_color": "blue",
+    "light_logo": "_static/logo.svg",
+    "dark_logo": "_static/logo.svg",
+    "github_url": "https://github.com/scikit-rf/scikit-rf",
+    # Icons in the navbar, linking to the community channels the README lists.
+    "nav_socials": [
+        {
+            "name": "GitHub",
+            "url": "https://github.com/scikit-rf/scikit-rf",
+            "icon": "simple-icons:github",
+        },
+        {
+            "name": "LinkedIn",
+            "url": "https://www.linkedin.com/groups/12462155/",
+            "icon": "simple-icons:linkedin",
+        },
+        {
+            "name": "Matrix",
+            "url": "https://app.element.io/#/room/#scikit-rf:matrix.org",
+            "icon": "simple-icons:matrix",
+        },
+    ],
+    "nav_links": [
+        {"title": "Home", "url": "index"},
+        {"title": "Tutorials", "url": "tutorials/index"},
+        {"title": "Examples", "url": "examples/index"},
+        {"title": "API", "url": "skrf/index"},
+        {"title": "GitHub", "url": "https://github.com/scikit-rf/scikit-rf", "external": True},
+    ],
+    # Two levels: each page, and the pages or section headings under it.
+    "toctree_collapse": True,
+    "toctree_maxdepth": 2,
+    "toctree_titles_only": False,
+    "show_ai_links": False,
+}
+
+html_css_files = ['skrf.css']
+html_js_files = ['skrf.js']
 
 # Add any paths that contain custom themes here, relative to this directory.
 # html_theme_path = []
 
 # The name for this set of Sphinx documents.  If None, it defaults to
 # "<project> v<release> documentation".
-html_title = 'scikit-rf Documentation'
+html_title = 'scikit-rf'
 
 # A shorter title for the navigation bar.  Default is the same as html_title.
 html_short_title = html_title
@@ -169,6 +212,15 @@ latex_preamble = r'\usepackage{epstopdf}'
 
 autosummary_generate = True
 
+# Link names in code examples, notebooks included, to their API pages.
+codeautolink_concat_default = True
+# Some docstring examples are pseudo-code that isn't valid Python; those just go unlinked.
+suppress_warnings = ['codeautolink.parse_block', 'codeautolink.match_block']
+
+# Copy code without its prompts.
+copybutton_prompt_text = r">>> |\.\.\. |\$ |In \[\d*\]: "
+copybutton_prompt_is_regexp = True
+
 # -- Options for manual page output --------------------------------------------
 
 # One entry per manual page. List of tuples
@@ -196,5 +248,40 @@ def process_signature(app, what, name, obj, options, signature, return_annotatio
 
     return signature, return_annotation
 
+# The API pages moved from api/ to skrf/. For each built page skrf/<path>,
+# write a stub at api/<path> that redirects to it, so old links keep working.
+# The script keeps the #fragment; the meta refresh is the fallback without JS.
+_REDIRECT_PAGE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Moved</title>
+<link rel="canonical" href="{target}">
+<meta http-equiv="refresh" content="0; url={target}">
+<script>location.replace("{target}" + location.hash);</script>
+</head>
+<body>This page has moved to <a href="{target}">{target}</a>.</body>
+</html>
+"""
+
+def write_api_redirects(app, exception):
+    if exception is not None or app.builder.format != "html":
+        return
+    outdir = str(app.outdir)
+    new_root = os.path.join(outdir, "skrf")
+    for dirpath, _, filenames in os.walk(new_root):
+        for filename in filenames:
+            if not filename.endswith(".html"):
+                continue
+            relpath = os.path.relpath(os.path.join(dirpath, filename), new_root)
+            stub = os.path.join(outdir, "api", relpath)
+            # relative, so that the redirect stays within the same docs version
+            depth = relpath.count(os.sep) + 1
+            target = "../" * depth + "skrf/" + relpath.replace(os.sep, "/")
+            os.makedirs(os.path.dirname(stub), exist_ok=True)
+            with open(stub, "w", encoding="utf-8") as f:
+                f.write(_REDIRECT_PAGE.format(target=target))
+
 def setup(app):
     app.connect("autodoc-process-signature", process_signature)
+    app.connect("build-finished", write_api_redirects)

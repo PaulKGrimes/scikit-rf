@@ -13,6 +13,7 @@ ipython `notebook <http://ipython.org/notebook.html>`_
 
     Installation
     Introduction
+    Frequency_units
     Networks
     Connecting_Networks
     Plotting
@@ -23,4 +24,5 @@ ipython `notebook <http://ipython.org/notebook.html>`_
     Q-Factor
     Media
     VectorFitting
+    VectorFittingParametric
     VirtualInstruments

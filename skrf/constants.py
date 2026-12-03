@@ -2,7 +2,7 @@
 .. currentmodule:: skrf.constants
 
 ========================================
-constants (:mod:`skrf.constants`)
+:mod:`constants <skrf.constants>`
 ========================================
 
 This module contains constants, numerical approximations, and unit conversions
@@ -52,6 +52,12 @@ This module contains constants, numerical approximations, and unit conversions
 
     Frequency units: "Hz", "kHz", "MHz", "GHz", "THz" (case-insensitive).
 
+.. data:: FREQ_UNIT_DEFAULT
+
+    Unit for newly constructed frequency objects, regardless of input units.
+    Also interprets omitted Frequency input units. Set to None to preserve
+    explicit/file units and interpret omitted input units as Hz.
+
 .. autosummary::
    :toctree: generated/
 
@@ -62,10 +68,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from numbers import Number
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 import numpy as np
-from scipy.constants import c, inch, mil
+import scipy
+
+scipy_consts = ["c", "inch", "mil", "mu_0", "epsilon_0"]
 
 # used as substitutes to handle mathematical singularities.
 INF = 1e99
@@ -127,6 +135,15 @@ Frequency units: "Hz", "kHz", "MHz", "GHz", "THz" (case-insensitive).
 """
 FREQ_UNITS: dict[FrequencyUnitT, float] = {"Hz": 1.0, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9, "THz": 1e12}
 
+FREQ_UNIT_DEFAULT: FrequencyUnitT | None = None
+"""
+Unit for newly constructed frequency objects, regardless of input units.
+Also interprets omitted Frequency input units. None (the default) preserves
+explicit/file units and interprets omitted input units as Hz. Existing objects
+and explicit assignments to Frequency.unit are not changed retroactively.
+An explicit Network f_unit overrides this setting for that network.
+"""
+
 SweepTypeT = Literal["lin", "log"]
 """
 Frequency sweep type, either "lin" or "log".
@@ -145,22 +162,31 @@ ErrorFunctionsT = Literal["average_l1_norm", "average_l2_norm", "maximum_l1_norm
 
 NumberLike = Number | Sequence[Number] | np.ndarray
 
-global distance_dict
-distance_dict = {
-    'm': 1.,
-    'cm': 1e-2,
-    'mm': 1e-3,
-    'um': 1e-6,
-    'in': inch,
-    'mil': mil,
-    's': c,
-    'us': 1e-6*c,
-    'ns': 1e-9*c,
-    'ps': 1e-12*c,
-}
+
+def get_distance_dict() -> dict[str, float]:
+    """Get a dictionary of distance units to meters conversion factors.
+
+    Returns
+    -------
+    distance_dict : dict
+        A dictionary where keys are unit strings and values are conversion factors to meters.
+    """
+    distance_dict = {
+        'm': 1.,
+        'cm': 1e-2,
+        'mm': 1e-3,
+        'um': 1e-6,
+        'in': scipy.constants.inch,
+        'mil': scipy.constants.mil,
+        's': scipy.constants.c,
+        'us': 1e-6 * scipy.constants.c,
+        'ns': 1e-9 * scipy.constants.c,
+        'ps': 1e-12 * scipy.constants.c,
+    }
+    return distance_dict
 
 
-def to_meters(d: NumberLike, unit: str = 'm', v_g: float = c) -> NumberLike:
+def to_meters(d: NumberLike, unit: str = 'm', v_g: float | None = None) -> NumberLike:
     """
     Translate various units of distance into meters.
 
@@ -179,13 +205,16 @@ def to_meters(d: NumberLike, unit: str = 'm', v_g: float = c) -> NumberLike:
     d_m : number of array-like
         distance in meters
     """
+    if v_g is None:
+        v_g = scipy.constants.c
+
     _distance_dict = {
         'm': 1.,
         'cm': 1e-2,
         'mm': 1e-3,
         'um': 1e-6,
-        'in': inch,
-        'mil': mil,
+        'in': scipy.constants.inch,
+        'mil': scipy.constants.mil,
         's': v_g,
         'us': 1e-6*v_g,
         'ns': 1e-9*v_g,
@@ -197,3 +226,11 @@ def to_meters(d: NumberLike, unit: str = 'm', v_g: float = c) -> NumberLike:
         return _distance_dict[unit]*d
     except KeyError as err:
         raise(ValueError('Incorrect unit')) from err
+
+
+def __getattr__(name: str) -> Any:
+    if name in scipy_consts:
+        return getattr(scipy.constants, name)
+    if name == "distance_dict":
+        return get_distance_dict()
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")

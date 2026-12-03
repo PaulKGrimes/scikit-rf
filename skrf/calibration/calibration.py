@@ -2,7 +2,7 @@
 .. module:: skrf.calibration.calibration
 
 ================================================================
-calibration (:mod:`skrf.calibration.calibration`)
+:mod:`calibration <skrf.calibration.calibration>`
 ================================================================
 
 
@@ -101,8 +101,12 @@ PNA interaction
    convert_pnacoefs_2_skrf
 
 """
-
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .plotting import Axes
 
 import json
 import warnings
@@ -116,14 +120,15 @@ from typing import Literal
 from warnings import warn
 
 import numpy as np
+import scipy
 from numpy import angle, einsum, exp, imag, invert, linalg, ones, poly1d, real, sqrt, zeros
 from numpy.linalg import det
-from scipy.optimize import least_squares
+from numpy.typing import NDArray
 
 from .. import __version__ as skrf__version__
 from .. import util
 from ..io.touchstone import read_zipped_touchstones
-from ..mathFunctions import ALMOST_ZERO, cross_ratio, find_closest, find_correct_sign, rand_c, sqrt_phase_unwrap
+from ..mathFunctions import ALMOST_ZERO, cross_ratio, find_closest, rand_c, sqrt_phase_unwrap
 from ..network import (
     Network,
     average,
@@ -138,10 +143,11 @@ from ..network import (
     zipfile,
 )
 from ..networkSet import NetworkSet
+from ..plotting import axes_kwarg
 
 logger = getLogger(__name__)
 
-ComplexArray = np.typing.NDArray[complex]
+ComplexArray = NDArray[complex]
 
 global coefs_list_12term
 coefs_list_12term =[
@@ -223,7 +229,8 @@ class Calibration:
         `sloppy_input=False`, then their elements must align. However,
         if the measured and ideals are dictionaries, or
         `sloppy_input=True`, then we will try to align them for you
-        based on the names of the networks (see `func:`align_measured_ideals`).
+        based on the names of the networks (see :func:`align_measured_ideals`).
+        Use `sloppy_input='exact'` to require exact network-name matches.
 
         You do not want to use this `sloppy_input` feature if the
         calibration depends on the standard order (like TRL).
@@ -238,9 +245,14 @@ class Calibration:
             Predicted ideal response of the calibration standards.
             The order must align with `ideals` list ( or use `sloppy_input`)
 
-        sloppy_input :  Boolean.
-            Allows ideals and measured lists to be 'aligned' based on
-            the network names.
+        sloppy_input : bool or 'exact'
+            Align standards by network name. True matches ideal names as
+            substrings of measured names, allowing repeated measurements
+            such as 'load,1' and 'load,2' to match 'load'. 'exact' requires
+            each measured name to match exactly one ideal name; unused
+            ideals are ignored. False keeps the supplied list order.
+            Dictionaries automatically enable substring matching unless
+            'exact' is requested. Dictionary keys are not used for matching.
 
         is_reciprocal : Boolean
             enables the reciprocity assumption on the calculation of the
@@ -283,7 +295,7 @@ class Calibration:
         self.sloppy_input=sloppy_input
         if sloppy_input:
             self.measured, self.ideals = \
-                align_measured_ideals(self.measured, self.ideals)
+                align_measured_ideals(self.measured, self.ideals, strict=sloppy_input == 'exact')
 
         self.self_calibration = self_calibration
         if not self_calibration and len(self.measured) != len(self.ideals):
@@ -1000,8 +1012,8 @@ class Calibration:
 
         write(file,self, *args, **kwargs)
 
-    @util.axes_kwarg
-    def plot_calibration_errors(self, *args, ax: util.Axes = None, **kwargs):
+    @axes_kwarg
+    def plot_calibration_errors(self, *args, ax: Axes = None, **kwargs):
         """
         Plot biased, unbiased and total error in dB scaled.
 
@@ -1077,77 +1089,106 @@ class Calibration:
 
 class OnePort(Calibration):
     r"""
-    Standard algorithm for a one port calibration.
+    Standard algorithm for a one-port calibration.
 
-    Solves the linear set of equations:
-
+    The measured reflection coefficient of each standard relates to its definition through
+    the bilinear (Moebius) transform of the error box [#Speciale]_,
 
     .. math::
-        e_{11}\mathbf{i_1m_1}-\Delta e\,\mathbf{i_1}+e_{00}=\mathbf{m_1}
 
-        e_{11}\mathbf{i_2m_2}-\Delta e\,\mathbf{i_2}+e_{00}=\mathbf{m_2}
+        \Gamma_\mathrm{meas}^{(k)} = \frac{t_{11}\Gamma_\mathrm{def}^{(k)} + t_{12}}
+                                          {t_{21}\Gamma_\mathrm{def}^{(k)} + 1}
 
-        e_{11}\mathbf{i_3m_3}-\Delta e\,\mathbf{i_3}+e_{00}=\mathbf{m_3}
+    where :math:`k` is the index of the standard and the :math:`t`'s are the T-parameters of
+    the error box, normalized to its last element. They relate to the classical error terms
+    as [#Marks]_
 
-        ...
+    .. math::
 
-    Where **m**'s and **i**'s are the measured and ideal reflection coefficients,
-    respectively.
+        \begin{bmatrix} t_{11} & t_{12} \\ t_{21} & 1 \end{bmatrix} =
+        \begin{bmatrix} E_\mathrm{R} - E_\mathrm{D}E_\mathrm{S} & E_\mathrm{D} \\
+                        -E_\mathrm{S} & 1 \end{bmatrix}
 
-    See :func:`__init__` for the correct parameters order. If more than three
-    standards are supplied, then a least square algorithm is applied.
+    with :math:`E_\mathrm{D}` the directivity, :math:`E_\mathrm{S}` the source match and
+    :math:`E_\mathrm{R}` the reflection tracking, also sometimes written as ``e00``, ``e11`` and
+    ``e01e10``, respectively.
 
-    See [1]_  and [2]_
+    Reordering the equation makes the problem linear in the T-parameters, so that :math:`K`
+    standards form the system :math:`\mathbf{A}\mathbf{x} = \mathbf{b}`, as follows:
+
+    .. math::
+
+        \begin{bmatrix}
+            \Gamma_\mathrm{def}^{(1)} & 1 & -\Gamma_\mathrm{def}^{(1)}\Gamma_\mathrm{meas}^{(1)} \\
+            \vdots & \vdots & \vdots \\
+            \Gamma_\mathrm{def}^{(K)} & 1 & -\Gamma_\mathrm{def}^{(K)}\Gamma_\mathrm{meas}^{(K)}
+        \end{bmatrix}
+        \begin{bmatrix} t_{11} \\ t_{12} \\ t_{21} \end{bmatrix} =
+        \begin{bmatrix} \Gamma_\mathrm{meas}^{(1)} \\ \vdots \\ \Gamma_\mathrm{meas}^{(K)} \end{bmatrix}
+
+    Three standards give a unique solution. With more standards the system is overdetermined
+    and is solved in a least squares sense.
+
+    Parameters
+    ----------
+    measured : list/dict of :class:`~skrf.network.Network` objects
+        Raw measurements of the calibration standards. The order
+        must align with the `ideals` parameter (or use `sloppy_input`).
+
+    ideals : list/dict of :class:`~skrf.network.Network` objects
+        Predicted ideal response of the calibration standards.
+        The order must align with the `measured` list (or use `sloppy_input`).
+
+    args, kwargs :
+        passed to :func:`Calibration.__init__`
+
+    Notes
+    -----
+    See :func:`Calibration.__init__` for details about automatic standards alignment
+    (aka `sloppy_input`).
+
+    Examples
+    --------
+    >>> import skrf as rf
+    >>> ideals = [rf.Network('ideal_short.s1p'),
+    ...           rf.Network('ideal_open.s1p'),
+    ...           rf.Network('ideal_load.s1p')]
+    >>> measured = [rf.Network('measured_short.s1p'),
+    ...             rf.Network('measured_open.s1p'),
+    ...             rf.Network('measured_load.s1p')]
+    >>> cal = rf.OnePort(measured=measured, ideals=ideals)
+    >>> dut = cal.apply_cal(rf.Network('measured_dut.s1p'))
+
+    A fourth standard makes the problem overdetermined, and it is then solved by least squares:
+
+    >>> ideals.append(rf.Network('ideal_offset_short.s1p'))
+    >>> measured.append(rf.Network('measured_offset_short.s1p'))
+    >>> cal = rf.OnePort(measured=measured, ideals=ideals)
+    >>> dut = cal.apply_cal(rf.Network('measured_dut.s1p'))
 
     References
     ----------
+    .. [#Speciale] R. A. Speciale, "Projective Matrix Transformations in Microwave Network
+        Theory," 1981 IEEE MTT-S International Microwave Symposium Digest, Los Angeles, CA,
+        USA, 1981, pp. 510-512, doi: https://doi.org/10.1109/MWSYM.1981.1129979
 
-    .. [1] http://na.tm.agilent.com/vnahelp/tip20.html
-
-    .. [2] Bauer, R.F., Jr.; Penfield, Paul, "De-Embedding and Unterminating,"
-        Microwave Theory and Techniques, IEEE Transactions on , vol.22, no.3, pp.282,288, Mar 1974
-        doi: 10.1109/TMTT.1974.1128212
-        URL: http://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=1128212&isnumber=25001
+    .. [#Marks] R. B. Marks, "Formulations of the Basic Vector Network Analyzer Error Model
+        including Switch-Terms," 50th ARFTG Conference Digest, Portland, OR, USA, 1997,
+        pp. 115-126, doi: https://doi.org/10.1109/ARFTG.1997.327265
 
     """
 
     family = 'OnePort'
-    def __init__(self, measured, ideals,*args, **kwargs):
+
+    def __init__(self, measured, ideals, *args, **kwargs):
         """
         One Port initializer.
-
-        If more than three standards are supplied then a least square
-        algorithm is applied.
-
-        Notes
-        -----
-        See func:`Calibration.__init__` for details about
-        automatic standards alignment (aka `sloppy_input`)
-
-
-        Parameters
-        ----------
-        measured : list/dict  of :class:`~skrf.network.Network` objects
-            Raw measurements of the calibration standards. The order
-            must align with the `ideals` parameter ( or use `sloppy_input`)
-
-        ideals : list/dict of :class:`~skrf.network.Network` objects
-            Predicted ideal response of the calibration standards.
-            The order must align with `ideals` list ( or use `sloppy_input`)
-
-        args, kwargs :
-            passed to func:`Calibration.__init__`
-
-        Notes
-        -----
-        This uses numpy.linalg.lstsq() for least squares calculation
 
         See Also
         --------
         Calibration.__init__
         """
-        Calibration.__init__(self, measured, ideals,
-                             *args, **kwargs)
+        Calibration.__init__(self, measured, ideals, *args, **kwargs)
 
     def _check_input(self):
         if not all([n.number_of_ports==1 for n in self.ideals]):
@@ -1156,69 +1197,58 @@ class OnePort(Calibration):
             raise ValueError(f'measured networks for {self.family} should be 1-port Networks')
 
     def run(self):
-        """ Run the calibration algorithm.
         """
-        numStds = self.nstandards
-        numCoefs=3
-
-        mList = [self.measured[k].s.reshape((-1,1)) for k in range(numStds)]
-        iList = [self.ideals[k].s.reshape((-1,1)) for k in range(numStds)]
-
+        Run the calibration algorithm.
+        """
         self._check_input()
 
-        # ASSERT: mList and aList are now kx1x1 matrices, where k in frequency
-        fLength = len(mList[0])
+        # the measured and defined reflection coefficients of shape (nfreqs, nstandards)
+        gamma_meas = np.array([ntwk.s.flatten() for ntwk in self.measured]).T
+        gamma_def  = np.array([ntwk.s.flatten() for ntwk in self.ideals]).T
+        nfreqs, nstds = gamma_meas.shape
+        if nstds < 3:
+            raise ValueError(f'{self.family} needs at least 3 standards, {nstds} were given.')
 
-        #initialize outputs
-        abc = np.zeros((fLength,numCoefs),dtype=complex)
-        residuals =     np.zeros((fLength,\
-                np.sign(numStds-numCoefs)),dtype=complex)
-        parameter_variance = np.zeros((fLength, 3,3),dtype=complex)
-        measurement_variance = np.zeros((fLength, 1),dtype=complex)
-        # loop through frequencies and form m, a vectors and
-        # the matrix M. where M = i1, 1, i1*m1
-        #                         i2, 1, i2*m2
-        #                                 ...etc
-        for f in list(range(fLength)):
-            #create  m, i, and 1 vectors
-            one = np.ones(shape=(numStds,1))
-            m = np.array([ mList[k][f] for k in range(numStds)]).reshape(-1,1)# m-vector at f
-            i = np.array([ iList[k][f] for k in range(numStds)]).reshape(-1,1)# i-vector at f
+        # the system A@x = b for the T-parameters x = [t11, t12, t21], one per frequency.
+        A = np.stack([gamma_def, np.ones_like(gamma_def), -gamma_def*gamma_meas], axis=-1)
+        b = gamma_meas[:, :, None]
 
-            # construct the matrix
-            Q = np.hstack([i, one, i*m])
-            # calculate least squares
-            abcTmp, residualsTmp = np.linalg.lstsq(Q,m,rcond=None)[0:2]
-            if numStds > 3:
-                measurement_variance[f,:]= residualsTmp/(numStds-numCoefs)
-                parameter_variance[f,:] = \
-                        abs(measurement_variance[f,:])*\
-                        np.linalg.inv(np.dot(Q.T,Q))
+        # the standards must stay distinguishable, otherwise A loses a rank at some frequency
+        u, s, vh = np.linalg.svd(A, full_matrices=False)
+        singular = s[:, -1] <= s[:, 0]*nstds*np.finfo(float).eps
+        for f in np.flatnonzero(singular):
+            warnings.warn(
+                f'The system is singular at {self.frequency.f_scaled[f]} '
+                f'{self.frequency.unit}. Ensure that the standards are far enough '
+                'away from each other on the Smith chart.', stacklevel=2
+                )
 
+        # solve linear least squares for every frequency at once.
+        x = (vh.conj().swapaxes(-1, -2)/s[:, None, :])@(u.conj().swapaxes(-1, -2)@b)
+        t11, t12, t21 = x[:, 0, 0], x[:, 1, 0], x[:, 2, 0]
 
-            abc[f,:] = abcTmp.flatten()
-            try:
-                residuals[f,:] = residualsTmp
-            except ValueError as err:
-                raise(ValueError('matrix has singular values. ensure standards are far enough away on smith chart'))\
-                    from err
+        # the T-parameters give the classical error terms, see the class docstring
+        self._coefs = {
+            'directivity': t12,
+            'reflection tracking': t11 - t12*t21,
+            'source match': -t21,
+            }
 
-        # convert the abc vector to standard error coefficients
-        a,b,c = abc[:,0], abc[:,1],abc[:,2]
-        e01e10 = a+b*c
-        e00 = b
-        e11 = c
-        self._coefs = {\
-                'directivity':e00,\
-                'reflection tracking':e01e10, \
-                'source match':e11\
-                }
+        # what the fit leaves over, and the covariance of x that it implies.
+        # as in numpy.linalg.lstsq, this is the sum of the squared residuals,
+        # and stays empty while three standards fit exactly.
+        residuals = np.zeros((nfreqs, np.sign(nstds - 3)), dtype=complex)
+        parameter_variance = np.zeros((nfreqs, 3, 3), dtype=complex)
+        if nstds > 3:
+            residuals[:, 0] = (abs((b - A@x)[:, :, 0])**2).sum(axis=1)
+            measurement_variance = residuals[:, 0].real/(nstds - 3)
+            # the covariance scales with inv(A^H@A), which is V@diag(1/s^2)@V^H
+            inv_AHA = (vh.conj().swapaxes(-1, -2)/s[:, None, :]**2)@vh
+            parameter_variance = measurement_variance[:, None, None]*inv_AHA
 
-
-        # output is a dictionary of information
         self._output_from_run = {
-            'residuals':residuals,
-            'parameter variance':parameter_variance
+            'residuals': residuals,
+            'parameter variance': parameter_variance
             }
 
         return None
@@ -1669,9 +1699,9 @@ class TwelveTerm(Calibration):
             guess for you by comparing measure transmission to trans_thres,
 
         trans_thres: float
-            The  minimum transmission magnitude (in dB) that is
+            The minimum transmission magnitude (in dB) that is
             the threshold for categorizing a transmissive standard.
-            Compared to the measured s21,s12  meaned over frequency
+            Compared to the measured s21,s12 averaged over frequency
             Only use if n_thrus=None.
 
         isolation : :class:`~skrf.network.Network` object
@@ -2881,7 +2911,8 @@ class NISTMultilineTRL(EightTerm):
 
         if np.isscalar(ref_plane):
             ref_plane = [ref_plane, ref_plane]
-        self.ref_plane = ref_plane
+        # Copy so later in-place edits do not mutate the caller's list.
+        self.ref_plane = [float(v) for v in ref_plane]
         self.er_est = er_est
         self.l = [float(v) for v in l] # cast to float, see gh-895
         self.Grefls = Grefls
@@ -3406,8 +3437,16 @@ class NISTMultilineTRL(EightTerm):
                 A2 *= shift2
                 C1 *= shift1
                 C2 *= shift2
-                R1 *= shift1
-                R2 *= shift2
+                if self.k_method == 'marks':
+                    # R1/R2 are per-port T-matrix scale factors.
+                    R1 *= exp(gamma[m]*self.ref_plane[0])
+                    R2 *= exp(gamma[m]*self.ref_plane[1])
+                else:
+                    # Transmission terms R1/R2 span both ports: one-way shift
+                    # uses the sum of the two plane offsets (see #1444).
+                    shift_tx = exp(-gamma[m]*(self.ref_plane[0] + self.ref_plane[1]))
+                    R1 *= shift_tx
+                    R2 *= shift_tx
 
             if self.c0 is not None:
                 #Estimate the line characteristic impedance
@@ -3668,6 +3707,10 @@ class TUGMultilineTRL(EightTerm):
     The overall algorithm is based on [1]_, but the weighting matrix calculation is based on [2]_.
     You can read the mathematical details online at [3]_.
 
+    The thru normalization uses the S-parameter formulation from [4]_. Optionally, the weighting
+    matrix can be scaled to compensate for repeated line lengths and to change the L-norm weighting
+    of the eigenvalue problem, as described in [5]_ (see ``compensate_repeated_lines`` and ``lnorm``).
+
     The calibration reference plane is at the edges of the first line.
     By default, the reference impedance of the calibration is the characteristic impedance
     of the transmission lines. If the characteristic impedance is known,
@@ -3705,6 +3748,13 @@ class TUGMultilineTRL(EightTerm):
 
     .. [3] https://ziadhatab.github.io/posts/multiline-trl-calibration/
 
+    .. [4] Z. Hatab, M. E. Gadringer and W. Bösch, "A Thru-Free Multiline Calibration,"
+        in IEEE Transactions on Instrumentation and Measurement, vol. 72, pp. 1-9, 2023,
+        Art no. 1008709, doi: https://doi.org/10.1109/TIM.2023.3308226
+
+    .. [5] Z. Hatab, M. E. Gadringer, and W. Bösch, "The Choice of Line Lengths in
+        Multiline Thru-Reflect-Line Calibration," arXiv: https://arxiv.org/abs/2512.18641
+
     See Also
     --------
     NISTMultilineTRL
@@ -3713,6 +3763,7 @@ class TUGMultilineTRL(EightTerm):
     family = 'TRL'
     def __init__(self, line_meas, line_lengths, er_est=1-.0j,
                 reflect_meas=None, reflect_est=None, reflect_offset=0, ref_plane=0,
+                compensate_repeated_lines=False, lnorm=1,
                 *args, **kwargs):
         r"""
         TUGMultilineTRL initializer.
@@ -3765,6 +3816,13 @@ class TUGMultilineTRL(EightTerm):
             Different shifts can be given to different ports by giving a two element list.
             First element is shift of port 1 and second is shift of port 2.
 
+        compensate_repeated_lines : bool
+            If True, scale the weighting matrix to compensate for line
+            measurements that share the same length (repeated lines). Default is False.
+
+        lnorm : int
+            Norm-weighting used in the eigenvalue problem (e.g. 1 for L1, 2 for L2). Default is 1.
+
         \*args, \*\*kwargs :  passed to EightTerm.__init__
             dont forget the `switch_terms` argument is important
 
@@ -3808,11 +3866,15 @@ class TUGMultilineTRL(EightTerm):
 
         self.ref_plane = np.atleast_1d(ref_plane)*np.ones(2)
 
+        self.compensate_repeated_lines = compensate_repeated_lines
+        self.lnorm = lnorm
+
     def run(self):
         # Constants
         c0 = 299792458  # speed of light in vacuum (m/s)
         Q  = np.array([[0,0,0,1], [0,-1,0,0], [0,0,-1,0], [1,0,0,0]])
         P  = np.array([[1,0,0,0], [0, 0,1,0], [0,1, 0,0], [0,0,0,1]])
+        P2 = np.array([[0,1],[1,0]])  # 2x2 permutation matrix
 
         # Functions used throughout the calibration
         def gamma2ereff(x, f):
@@ -3828,13 +3890,13 @@ class TUGMultilineTRL(EightTerm):
             T[1,1] = 1
             return T if pseudo else T/S[1,0]
 
-        def t2s_single(T, pseudo=False):
-            S = T.copy()
-            S[0,0] = T[0,1]
-            S[0,1] = T[0,0]*T[1,1]-T[0,1]*T[1,0]
-            S[1,0] = 1
-            S[1,1] = -T[1,0]
-            return S if pseudo else S/T[1,1]
+        def LFTinv(E, S):
+            # inverse linear fractional transformation (measured -> de-embedded S)
+            # R. A. Speciale, "Projective Matrix Transformations in Microwave Network Theory,"
+            #     1981 IEEE MTT-S International Microwave Symposium Digest.
+            N = S.shape[0]
+            E11, E12, E21, E22 = E[:N,:N], E[:N,N:], E[N:,:N], E[N:,N:]
+            return np.linalg.inv(S@E21 - E11)@(E12 - S@E22)
 
         def compute_G_with_takagi(A):
             '''
@@ -3861,30 +3923,26 @@ class TUGMultilineTRL(EightTerm):
             # inverse covariance matrix for propagation constant computation
             return np.eye(N-1, dtype=complex) - (1/N)*np.ones(shape=(N-1, N-1), dtype=complex)
 
-        def compute_gamma(X_inv, M, lengths, gamma_est, inx=0):
-            # gamma = alpha + 1j*beta is determined through linear weighted least-squares
-            # with inx you can choose the reference line. doesn't make any difference.
+        def compute_gamma(z, lengths, gamma_est, inx=None):
+            # gamma = alpha + 1j*beta is determined through linear weighted least-squares.
+            # pick line that maximizes the unwrapping margin |dbeta*(l-l_ref)| < pi.
+            if inx is None:
+                inx = np.argmin([abs(lengths - l).max() for l in lengths])
             lengths = lengths - lengths[inx]
-            EX = (X_inv@M)[[0,-1],:]             # extract z and y columns
-            EX = np.diag(1/EX[:,inx])@EX        # normalize to a reference line based on index `inx` (can be any)
-            del_inx = np.arange(len(lengths)) != inx  # get rid of the reference line
+            z = z/z[inx]
+            del_inx = np.arange(len(lengths)) != inx  # get rid of the reference line (i.e., thru)
 
-            # solve for alpha
-            l = -2*lengths[del_inx]
-            gamma_l = np.log(EX[0,:]/EX[-1,:])[del_inx]
-            alpha =  WLS(l, gamma_l.real, Vgl(len(l)+1))
-
-            # solve for beta
             l = -lengths[del_inx]
-            gamma_l = np.log((EX[0,:] + 1/EX[-1,:])/2)[del_inx]
+            gamma_l = np.log(z[del_inx])
             n = np.round( (gamma_l - gamma_est*l).imag/np.pi/2 )
             gamma_l = gamma_l - 1j*2*np.pi*n # unwrap
-            beta = WLS(l, gamma_l.imag, Vgl(len(l)+1))
-            return alpha + 1j*beta
+            gamma = WLS(l, gamma_l, Vgl(len(l)+1))
+            # ensure positive imaginary part (delay/causality) in case unwrapping is imperfect.
+            return gamma.real + 1j*abs(gamma.imag)
 
         def solve_quadratic(v1, v2, inx, x_est):
             # This is related to solving the normalized error terms using nullspace approach.
-            # The variable `inx` allowes to reuse the function to shuffel the coefficient to get other error terms.
+            # The variable `inx` allows to reuse the function to shuffle the coefficient to get other error terms.
             v12,v13 = v1[inx]
             v22,v23 = v2[inx]
             mask = np.ones(v1.shape, bool)
@@ -3907,22 +3965,37 @@ class TUGMultilineTRL(EightTerm):
             mininx = np.argmin( abs(x - x_est).sum(axis=1) )
             return x[mininx]
 
+        def compute_lambd(gamma, lengths):
+            # compute eigenvalue estimate based on gamma.
+            z = np.exp(-gamma*lengths)
+            y = 1/z
+            W = (np.outer(y,z) - np.outer(z,y)).conj()
+            return abs(W.conj()*W).sum()/2
+
         line_meas_S    = np.array([x.s for x in self.line_meas])    # get the S-parameters
         reflect_meas_S = np.array([x.s for x in self.reflect_meas]) # get the S-parameters
         lengths = np.atleast_1d( self.line_lengths )  # make numpy array
         er_est = self.er_est
         reflect_est = self.reflect_est
         reflect_offset = self.reflect_offset
+        compensate_repeated_lines = self.compensate_repeated_lines
+        lnorm = self.lnorm
 
-        fpoints = len(self.freq.f)
+        freqs   = self.freq.f
+        fpoints = len(freqs)
         Xs = np.zeros(shape=(fpoints, 4, 4), dtype=complex)  # to store the combined error boxes (6 error terms)
         ks = np.zeros(shape=(fpoints,), dtype=complex)  # to store the 7th transmission error terms
         er_effs = np.zeros(shape=(fpoints,), dtype=complex)
         gammas = np.zeros(shape=(fpoints,), dtype=complex)
-        lambds = np.zeros(shape=(fpoints,), dtype=float)  # to store the eigenvalue of the weighted eigendecomposition
+        lambds = np.zeros(shape=(fpoints,), dtype=float)  # eigenvalue of the (scaled) weighted eigendecomposition
+        kappas = np.zeros(shape=(fpoints,), dtype=float)  # normalized eigenvalue (scaled)
+
+        # initial propagation constant estimate (carried forward across frequency)
+        gamma_est = ereff2gamma(er_est, freqs[0])
+        gamma_est = abs(gamma_est.real) + 1j*abs(gamma_est.imag)  # this to avoid sign inconsistencies
 
         # compute the calibration at each frequency point
-        for m, f in enumerate(self.freq.f):
+        for m, f in enumerate(freqs):
             # measurements
             Mi   = np.array([s2t_single(x) for x in line_meas_S[:,m,:,:]]) # convert to T-parameters
             M    = np.array([x.flatten('F') for x in Mi]).T
@@ -3932,22 +4005,40 @@ class TUGMultilineTRL(EightTerm):
             G, lambd = compute_G_with_takagi(Dinv@M.T@P@Q@M)
             W = (G@np.array([[0,1j],[-1j,0]])@G.T).conj()
 
-            gamma_est = ereff2gamma(er_est, f)
-            gamma_est = abs(gamma_est.real) + 1j*abs(gamma_est.imag)  # this to avoid sign inconsistencies
+            ## recover z = exp(-gamma*length) from the matrix G (rank-1 recovery)
+            zy = G@np.array([[1,-1j],[1j,1]])@G.T  # outer product of z and y (up to sign of W)
+            eigval, eigvec = np.linalg.eig(zy)
+            z = eigvec[:,np.argmax(abs(eigval))]
 
+            ## resolve the sign of W and invert z if needed
             z_est = np.exp(-gamma_est*lengths)
-            y_est = 1/z_est
-            W_est = (np.outer(y_est,z_est) - np.outer(z_est,y_est)).conj()
-            W = -W if abs(W-W_est).sum() > abs(W+W_est).sum() else W # resolve the sign ambiguity
+            lambd_est = (1/z_est).dot(W).dot(z_est)  # projection of the estimate onto W (defines lambda's sign)
+            if abs(lambd_est - lambd) > abs(lambd_est + lambd):
+                W = -W
+                z = 1/z
+
+            ## scale the weighting matrix to handle repeated lengths and/or the L-norm weighting
+            _, inv, counts = np.unique(lengths, return_inverse=True, return_counts=True)
+            q  = 1/counts[inv]
+            S1 = np.outer(q, q) if compensate_repeated_lines else 1  # compensate repeated lengths
+            S2 = abs(W)**(lnorm-1)                                   # change the L-norm weighting
+            WS = W*(S1*S2)
+            lambd_S = 0.5*abs(WS.conj()*W).sum()  # scaled eigenvalue
+            kappa_S = 2*lambd_S/abs(WS).sum()     # normalized scaled eigenvalue
 
             ## weighted eigenvalue problem
-            F = M@W@Dinv@M.T@P@Q
-            eigval, eigvec = np.linalg.eig(F+lambd*np.eye(4))
+            F = M@WS@Dinv@M.T@P@Q
+            eigval, eigvec = np.linalg.eig(F)
             inx = np.argsort(abs(eigval))
-            v1 = eigvec[:,inx[0]]
-            v2 = eigvec[:,inx[1]]
-            v3 = eigvec[:,inx[2]]
-            v4 = eigvec[:,inx[3]]
+            v2 = eigvec[:,inx[0]]  # null space
+            v3 = eigvec[:,inx[1]]  # null space
+            v1 = eigvec[:,inx[2]]  # range space
+            v4 = eigvec[:,inx[3]]  # range space
+            # the eigenvalue from the eigenproblem should match the one from Takagi decomposition.
+            lambd_eigval = (eigval[inx[3]] - eigval[inx[2]])/2
+            if abs(lambd_eigval - lambd_S) > abs(lambd_eigval + lambd_S):
+                v1, v4 = v4, v1  # swap if the assumed order is wrong
+
             x1__est = v1/v1[0]
             x1__est[-1] = x1__est[1]*x1__est[2]
             x4_est = v4/v4[-1]
@@ -3966,21 +4057,32 @@ class TUGMultilineTRL(EightTerm):
             b21 = (x3_[0] + x4[1])/2
             a21_a11 = (x1_[1] + x3_[3])/2
             b12_b11 = (x1_[2] + x2_[3])/2
-            X_ = np.kron([[1,b21],[b12_b11,1]], [[1,a12],[a21_a11,1]]) # normalized cal coefficients
+            A_ = np.array([[1,a12],[a21_a11,1]])
+            B_ = np.array([[1,b12_b11],[b21,1]])
+            X_ = np.kron(B_.T, A_)  # normalized cal coefficients
+            Zero = np.zeros_like(A_)
+            E_ = P.T@np.block([[A_, Zero],[Zero, P2@np.linalg.inv(B_)@P2]])@P  # 16-term error-box
 
-            X_inv = np.linalg.inv(X_)
+            ## de-embed the lines and recover s21 = exp(-gamma*length) (rank-1 recovery)
+            Slines_cal = np.array([LFTinv(E_, s) for s in line_meas_S[:,m,:,:]])
+            R = np.vstack(( Slines_cal[:, 1, 0], Slines_cal[:, 0, 1] ))
+            _,_,vh = np.linalg.svd(R)
+            s21 = vh[0,:]/vh[0,0]  # normalized to the thru
 
-            ## compute propagation constant
-            gamma = compute_gamma(X_inv, M, lengths, gamma_est)
-            er_eff = gamma2ereff(gamma, f) # new estimate of er_eff
-            er_est = er_eff
+            ## compute propagation constant two ways. gamma2 is reported to the user, while
+            ## gamma1 is the internal estimate for the reflect offset and the next frequency.
+            gamma1 = compute_gamma(z, lengths, gamma_est)    # from the Takagi matrix G
+            gamma2 = compute_gamma(s21, lengths, gamma_est)  # from the de-embedded lines
+            if abs(compute_lambd(gamma2, lengths) - lambd) < abs(compute_lambd(gamma1, lengths) - lambd):
+                gamma1 = gamma2
+            er_eff = gamma2ereff(gamma2, f)
 
-            ## solve a11b11 and k from thru measurement (first line in the list)
-            ka11b11,_,_,k = X_inv@M[:,0]
-            a11b11 = ka11b11/k
+            ## solve a11b11 and k from the thru measurement (S-parameter formulation; forces thru S21=S12=1)
+            k = 1/Slines_cal[0,1,0]
+            a11b11 = Slines_cal[0,0,1]/k
             # shift plane to edges of the thru standard plus defined reference plane
-            a11b11 = a11b11*np.exp(2*gamma*(lengths[0] - self.ref_plane.sum()))
-            k = k*np.exp(-gamma*(lengths[0] - self.ref_plane.sum()))
+            a11b11 = a11b11*np.exp(2*gamma2*(lengths[0] - self.ref_plane.sum()))
+            k = k*np.exp(-gamma2*(lengths[0] - self.ref_plane.sum()))
 
             if np.isnan(reflect_meas_S[0,m,0,0]):
                 # no reflect measurement available.
@@ -3988,35 +4090,35 @@ class TUGMultilineTRL(EightTerm):
                 b11 = a11
             else:
                 # solve for a11/b11, a11 and b11 (use redundant reflect measurement, if available)
-                reflect_est_offset = reflect_est*np.exp(-2*gamma*reflect_offset) # shift estimated reflect
-                Mr = np.array([s2t_single(x, pseudo=True).flatten('F') for x in reflect_meas_S[:,m,:,:]]).T
-                T  = X_inv@Mr
-                a11_b11 = -T[2,:]/T[1,:]
+                reflect_est_offset = reflect_est*np.exp(-2*gamma1*reflect_offset) # shift estimated reflect
+                Sreflect_cal = np.array([LFTinv(E_, s) for s in reflect_meas_S[:,m,:,:]])
+                R = np.vstack(( Sreflect_cal[:, 0, 0], Sreflect_cal[:, 1, 1] ))
+                u,_,_ = np.linalg.svd(R)  # rank-1 recovery across all reflect measurements
+                a11_b11 = u[0,0]/u[1,0]   # this is a11/b11
                 a11 = np.sqrt(a11_b11*a11b11)
                 b11 = a11b11/a11
-                G_cal = (
-                    (reflect_meas_S[:,m,0,0] - a12) / (1 - reflect_meas_S[:,m,0,0]*a21_a11)/a11
-                    + (reflect_meas_S[:,m,1,1]
-                    + b21)/(1 + reflect_meas_S[:,m,1,1]*b12_b11)/b11 )/2  # average
-                for inx,(Gcal,Gest) in enumerate(zip(G_cal, reflect_est_offset)):
-                    if abs(Gcal - Gest) > abs(Gcal + Gest):
-                        a11[inx]   = -a11[inx]
-                        b11[inx]   = -b11[inx]
-                        G_cal[inx] = -G_cal[inx]
-                a11 = a11.mean()
-                b11 = b11.mean()
+                G_cal = (Sreflect_cal[:,0,0]/a11 + Sreflect_cal[:,1,1]/b11)/2  # average
+                if np.abs(G_cal + reflect_est_offset).sum() < np.abs(G_cal - reflect_est_offset).sum():
+                    a11 = -a11
+                    b11 = -b11
 
             X  = X_@np.diag([a11b11, b11, a11, 1]) # build the calibration matrix (de-normalize)
 
             Xs[m] = X
             ks[m] = k
-            gammas[m]  = gamma
+            gammas[m]  = gamma2
             er_effs[m] = er_eff
-            lambds[m]  = lambd
+            lambds[m]  = lambd_S
+            kappas[m]  = kappa_S
+
+            # carry the propagation constant forward as the estimate for the next frequency
+            if m+1 < fpoints:
+                gamma_est = (gamma1/f)*freqs[m+1]
 
         self._er_eff = er_effs
         self._gamma  = gammas
         self._lambd  = lambds
+        self._kappa  = kappas
 
         e = np.zeros(shape=(len(self.freq.f), 7), dtype=complex)
         e[:,0] =  Xs[:,2,3]
@@ -4083,7 +4185,7 @@ class TUGMultilineTRL(EightTerm):
         """
         Eigenvalue of the weighted eigendecomposition.
         The closer the eigenvalue to zero, the more sensitive the calibration to error.
-        Similar to the normalized standard deviation of NIST multiline TRL, but reversed.
+        Inversely proportional to the normalized standard deviation of NIST multiline TRL.
 
         """
         try:
@@ -4091,6 +4193,33 @@ class TUGMultilineTRL(EightTerm):
         except(AttributeError):
             self.run()
             return self._lambd
+
+    @property
+    def kappa(self):
+        """
+        Normalized eigenvalue of the weighted eigendecomposition.
+
+        It is the eigenvalue divided by the mean magnitude of the weighting matrix, providing
+        a scale-independent measure of how well-conditioned the calibration is. See [5]_.
+
+        """
+        try:
+            return self._kappa
+        except(AttributeError):
+            self.run()
+            return self._kappa
+
+    @property
+    def effective_phase_deg(self):
+        """
+        Effective phase of the calibration, ``arcsin(kappa/2)``, in degrees.
+
+        A quality metric derived from the normalized eigenvalue :attr:`kappa`:
+        values approaching 90 degrees indicate a well-conditioned calibration.
+        ``kappa/2`` is clipped to 1, so the result is capped at 90 degrees. See [5]_.
+
+        """
+        return np.degrees(np.arcsin(np.clip(self.kappa/2, -1, 1)))
 
 
 class UnknownThru(EightTerm):
@@ -4540,6 +4669,30 @@ class LRRM(EightTerm):
             isolation = isolation,
             **kwargs)
 
+    @staticmethod
+    def _reactance_roots(a, b, c):
+        """Solve the match reactance equation without subtractive cancellation."""
+        if np.any((a == 0) & (b == 0)):
+            raise ValueError('Cannot determine match inductance: the reactance equation is degenerate.')
+
+        det = b**2 - 4*a*c
+        negative_det = det < 0
+        if np.any(negative_det):
+            warnings.warn('Load inductance determination failed. Calibration might be incorrect.', stacklevel=3)
+        det[negative_det] = 0
+        q = -0.5 * (b + np.copysign(np.sqrt(det), b))
+        roots = [np.zeros_like(a), np.zeros_like(a)]
+        np.divide(q, a, out=roots[0], where=a != 0)
+        np.divide(c, q, out=roots[1], where=q != 0)
+        # Clamping the discriminant invalidates c/q; keep the repeated root.
+        roots[1][negative_det] = roots[0][negative_det]
+        # A flush thru gives a linear equation with one finite root.
+        roots[0][a == 0] = roots[1][a == 0]
+        # Preserve the +sqrt, -sqrt ordering used to choose between equal guesses.
+        negative_b = np.signbit(b)
+        return [np.where(negative_b, roots[0], roots[1]),
+                np.where(negative_b, roots[1], roots[0])]
+
     def run(self):
         mList = [k for k in self.measured_unterminated]
         lm = mList[0]
@@ -4667,13 +4820,7 @@ class LRRM(EightTerm):
         b = 4*R*(gr2.imag + (gr2*thru_s21**(-2)).imag)
         c = 4*R**2*(np.abs(gr2)**2 - 1)
 
-        det = b**2 - 4*a*c
-        if np.any(det < 0):
-            warnings.warn('Load inductance determination failed. Calibration might be incorrect.', stacklevel=2)
-        det[det < 0] = 0
-        wL = [None, None]
-        wL[0] = (-b+np.sqrt(det))/(2*a)
-        wL[1] = (-b-np.sqrt(det))/(2*a)
+        wL = self._reactance_roots(a, b, c)
 
         gm_guess = [None, None]
         for p in [0,1]:
@@ -4718,7 +4865,9 @@ class LRRM(EightTerm):
             if init_guess[li] < np.mean(min_l(l0)**2):
                 l0 = best_guess
 
-            sol = least_squares(min_l, l0, method="lm", diff_step=np.sqrt(np.finfo(np.float64).resolution))
+            sol = scipy.optimize.least_squares(
+                min_l, l0, method="lm", diff_step=np.sqrt(np.finfo(np.float64).resolution)
+            )
             match_l = sol.x * np.ones(match_l.shape)
             match_c = zeros
 
@@ -4771,7 +4920,7 @@ class LRRM(EightTerm):
             l0 = best_guess[0]
             c0 = best_guess[1]
 
-            sol = least_squares(min_lc, [l0, c0], method='lm')
+            sol = scipy.optimize.least_squares(min_lc, [l0, c0], method='lm')
             match_l = sol.x[0] * np.ones(match_l.shape)
             match_c = sol.x[1] * np.ones(match_l.shape)
 
@@ -6220,7 +6369,7 @@ def unterminate(ntwk, gamma_f, gamma_r):
 
     Parameters
     ----------
-    two_port : 2-port Network
+    ntwk : 2-port Network
         the raw measurement
     gamma_f : 1-port Network
         the measured forward switch term.
@@ -6265,7 +6414,7 @@ def terminate(ntwk, gamma_f, gamma_r):
 
     Parameters
     ----------
-    two_port : 2-port Network
+    ntwk : 2-port Network
         an unterminated network
     gamma_f : 1-port Network
         measured forward switch term.
@@ -6309,7 +6458,7 @@ def terminate_nport(ntwk, gammas):
 
     Parameters
     ----------
-    two_port : Network
+    ntwk : Network
         an unterminated network.
     gammas : list of 1-port Network
         measured switch term.
@@ -6415,8 +6564,8 @@ def determine_line(thru_m, line_m, line_approx=None):
     Given raw measurements of a `thru` and a matched `line` with unknown
     s21, this will calculate the response of the line. This works for
     lossy lines, and attenuators. The `line_approx`
-    is an approximation to line, this used to choose the correct
-    root sign. If left as `None`, it will be estimated from raw measurements,
+    is an approximation to the line response. The root closest to its
+    complex transmission is selected. If left as `None`, it will be estimated from raw measurements,
     which requires your error networks to be well matched  (S_ij >>S_ii).
 
 
@@ -6475,7 +6624,7 @@ def determine_line(thru_m, line_m, line_approx=None):
     # we need to choose the correct one
     w,v = linalg.eig(C.t)
     s12_0, s12_1 = w[:,0], w[:,1]
-    s12 = find_correct_sign(s12_0, s12_1, line_approx_s21)
+    s12 = find_closest(s12_0, s12_1, line_approx_s21)
     found_line = line_m.copy()
     found_line.s = np.array([[zero, s12],[s12,zero]]).transpose(2,0,1)
     return found_line
@@ -6818,11 +6967,41 @@ def convert_skrfcoefs_2_pna(coefs, ports = (1,2)):
 
     return pna_coefs
 
-def align_measured_ideals(measured, ideals):
+def align_measured_ideals(measured, ideals, strict=False):
     """
-    Aligns two lists of networks based on the intersection of their names.
+    Align two lists of networks by name.
+
+    Parameters
+    ----------
+    measured, ideals : list of :class:`~skrf.network.Network`
+        Measured and ideal calibration standards.
+    strict : bool, optional
+        If False, match ideal names as substrings of measured names.
+        If True, require a nonempty measured name and exactly one ideal
+        with the same name. Repeated measurements can share one ideal.
+
+    Returns
+    -------
+    measured, ideals : list of :class:`~skrf.network.Network`
+        Aligned standards in measured order. Unused ideals are omitted.
+
+    Raises
+    ------
+    ValueError
+        If strict matching cannot find exactly one ideal for a measurement.
 
     """
+    if strict:
+        aligned_measured, aligned_ideals = [], []
+        for measure in measured:
+            matches = [ideal for ideal in ideals if measure.name and ideal.name == measure.name]
+            if len(matches) != 1:
+                raise ValueError(f'Measured standard {measure.name!r} must match exactly one ideal by name; '
+                                 f'found {len(matches)}.')
+            aligned_measured.append(measure)
+            aligned_ideals.append(matches[0])
+        return aligned_measured, aligned_ideals
+
     measured = [ measure for measure in measured\
         for ideal in ideals if ideal.name in measure.name]
     ideals = [ ideal for measure in measured\

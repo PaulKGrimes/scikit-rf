@@ -13,16 +13,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy import sqrt, where
-from scipy.constants import epsilon_0, mu_0, pi
-from scipy.special import jn_zeros, jnp_zeros
+import scipy
+from numpy import pi, sqrt, where
 
-from ..constants import NumberLike
+from .. import constants as _const
 from ..data import materials
 from .freespace import Freespace
 from .media import Media
 
 if TYPE_CHECKING:
+    from ..constants import NumberLike
     from ..frequency import Frequency
 
 
@@ -162,12 +162,11 @@ class CircularWaveguide(Media):
             passed to :class:`~skrf.media.media.Media`'s constructor
             (:func:`~skrf.media.media.Media.__init__`
         """
-
-        mu = mu_0*mu_r
-        ep = epsilon_0*ep_r
+        mu = _const.mu_0*mu_r
+        ep = _const.epsilon_0*ep_r
         w = 2*pi*f
         # if self.mode_type =="te":
-        u = jnp_zeros(1, 1)[-1]
+        u = scipy.special.jnp_zeros(1, 1)[-1]
         r =u/(w*mu) * 1./sqrt(1/(z0*1j)**2+ep/mu)
 
         kwargs.update(dict(frequency=frequency, r=r, m=1, n=1, ep_r=ep_r, mu_r=mu_r))
@@ -184,7 +183,7 @@ class CircularWaveguide(Media):
         ep : number
             filling material's relative permittivity
         """
-        return self.ep_r * epsilon_0
+        return self.ep_r * _const.epsilon_0
 
     @property
     def mu(self) -> NumberLike:
@@ -197,7 +196,7 @@ class CircularWaveguide(Media):
             filling material's relative permeability
 
         """
-        return self.mu_r * mu_0
+        return self.mu_r * _const.mu_0
 
     @property
     def k0(self) -> NumberLike:
@@ -237,9 +236,9 @@ class CircularWaveguide(Media):
             cut-off wavenumber
         """
         if self.mode_type =="te":
-            u = jnp_zeros(self.m, self.n)[-1]
+            u = scipy.special.jnp_zeros(self.m, self.n)[-1]
         elif self.mode_type =="tm":
-            u = jn_zeros(self.m,self.n)[-1]
+            u = scipy.special.jn_zeros(self.m,self.n)[-1]
         return u/self.r
 
     @property
@@ -377,38 +376,38 @@ class CircularWaveguide(Media):
     @property
     def alpha_c(self) -> NumberLike:
         """
-        Loss due to finite conductivity of the sidewalls for the fundamental mode TE11. Higher order
-        modes are not implemented, as well as effects due to surface roughness.
+        Loss due to finite conductivity of the sidewalls.
+        Effects due to surface roughness are not implemented.
 
         In units of Np/m
 
         See property `rho` for setting conductivity.
 
-        Effects of finite conductivity are taken from [#]_, but expressed in the same terms as in [#]_.
+        Effects of finite conductivity are taken from [#].
 
         References
         ----------
 
-        .. [#] Eq. (3.133), Chapter 3.4, Microwave Engineering, Pozar David, 2011
-        .. [#] Eq. (9.8.1), Chapter 9, Electromagnetic Waves and Antennas by Sophocles J. Orfanidis
-            http://eceweb1.rutgers.edu/~orfanidi/ewa/
+        .. [#] Eq. (9-34a) and Eq. (9-34b), Chapter 9.2.3,
+            Advanced Engineering Electromagnetics, Balanis Constantine A., 2024
 
         See Also
         --------
         rho
         """
-
-        # TODO: Generalize to higher order modes
-        if (self.mode_type != "te") or (self.m != 1) or (self.n != 1):
-            raise NotImplementedError
-
         if self.rho is None:
             return 0
-        r, w, ep, rho, f_n = self.r, self.frequency.w, self.ep, \
-            self.rho, self.f_norm
-        u= self.kc*r
-        return 1./r * sqrt( (w*ep)/(2./rho) ) * ( (1/f_n)**2 + 1/(u**2 - 1) ) \
-            /sqrt(1-(1/f_n)**2)
+        r, w, m, n, rho, f_n, mu = self.r, self.frequency.w, self.m, self.n, \
+            self.rho, self.f_norm, self.mu
+        Rs = np.sqrt(w * mu * rho / 2)
+        z0 = np.sqrt(_const.mu_0 / _const.epsilon_0)
+        if (self.mode_type == "tm"):
+            return Rs / r / z0 / np.sqrt(1 - (1 / f_n)**2)
+        elif (self.mode_type == "te"):
+            Jp = scipy.special.jnp_zeros(m, n)[-1]
+            return Rs / r / z0 / np.sqrt(1 - (1 / f_n)**2) * ((1 / f_n)**2 + m**2 / (Jp**2 - m**2))
+        else:
+            raise NotImplementedError
 
     @property
     def z0_characteristic(self) -> NumberLike:

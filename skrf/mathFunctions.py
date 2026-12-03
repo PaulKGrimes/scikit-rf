@@ -1,5 +1,5 @@
 """
-mathFunctions (:mod:`skrf.mathFunctions`)
+:mod:`mathFunctions <skrf.mathFunctions>`
 =============================================
 
 
@@ -123,8 +123,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import numpy as np
+import scipy
 from numpy import imag, pi, real, unwrap
-from scipy import signal
 
 from .constants import ALMOST_ZERO, EIG_COND, EIG_MIN, INF, LOG_OF_NEG, NumberLike
 
@@ -580,7 +580,7 @@ def sqrt_known_sign(z_squared: NumberLike, z_approx: NumberLike):
     z = np.sqrt(z_squared)
     return np.where(
         np.sign(np.angle(z)) == np.sign(np.angle(z_approx)),
-        z, z.conj())
+        z, -z)
 
 
 def find_correct_sign(z1: NumberLike, z2: NumberLike, z_approx: NumberLike):
@@ -991,12 +991,10 @@ def psd2TimeDomain(f: np.ndarray, y: np.ndarray, windowType: str = 'hamming'):
     If spectrum is not baseband then, `timeSignal` is modulated by `exp(t*2*pi*f[0])`.
     So keep in mind units. Also, due to this, `f` must be increasing left to right.
     """
-
-
     # apply window function
     # make sure windowType exists in scipy.signal
-    if callable(getattr(signal, windowType)) and (windowType != 'rect' ):
-        window = getattr(signal, windowType)(len(f))
+    if callable(getattr(scipy.signal, windowType)) and (windowType != 'rect' ):
+        window = getattr(scipy.signal, windowType)(len(f))
         y = y * window
 
     #create other half of spectrum
@@ -1412,6 +1410,6 @@ def nudge_eig(mat: np.ndarray,
     eigw[mask] = np.maximum(mask_cond, mask_min)
 
     # Now assemble the eigendecomposited matrices back
-    e = np.zeros_like(mat)
+    e = np.zeros_like(mat, dtype=np.complex128)
     np.einsum('ijj->ij', e)[...] = eigw
     return rsolve(eigv, eigv @ e)

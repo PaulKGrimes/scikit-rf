@@ -63,10 +63,6 @@ from ..network import Network
 
 logger = getLogger(__name__)
 
-
-# delayed imports
-# from pandas import Series, Index, DataFrame
-
 def read_pna_csv(filename, *args, **kwargs) -> tuple[str, str, np.ndarray]:
     r"""
     Reads data from a csv file written by an Agilient PNA.
@@ -582,7 +578,7 @@ def pna_csv_header_split(filename):
     warn("deprecated", DeprecationWarning, stacklevel=2)
     header, comments, d = read_pna_csv(filename)
 
-    n_traces =  d.shape[1] - 1 # because theres is one frequency column
+    n_traces =  d.shape[1] - 1 # because there is one frequency column
 
     if header.count(',') == n_traces:
         cols = header.split(',') # column names
@@ -690,7 +686,7 @@ def pna_csv_2_scalar_ntwks(filename, *args, **kwargs):
     warn("deprecated", DeprecationWarning, stacklevel=2)
     header, comments, d = read_pna_csv(filename)
 
-    n_traces =  d.shape[1] - 1 # because theres is one frequency column
+    n_traces =  d.shape[1] - 1 # because there is one frequency column
 
     cols = pna_csv_header_split(filename)
 

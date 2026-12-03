@@ -1,4 +1,4 @@
-vectorFitting (:mod:`skrf.vectorFitting`)
+:mod:`vectorFitting <skrf.vectorFitting>`
 =========================================
 Module for vector fitting of networks.
 
@@ -10,3 +10,4 @@ Module for vector fitting of networks.
     :recursive:
 
     VectorFitting
+    VectorFittingParametric

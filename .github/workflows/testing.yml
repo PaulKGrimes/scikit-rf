@@ -6,20 +6,23 @@ jobs:
   Tests:
 
     runs-on: ubuntu-latest
+    env:
+      OPENBLAS_CORETYPE: Haswell
     permissions:
       checks: write
       pull-requests: write
     strategy:
+      fail-fast: true
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
-    - uses: astral-sh/setup-uv@v7
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
     - name: Install minimal dependencies
       run: |
@@ -30,13 +33,14 @@ jobs:
 
     # run the tests located in skrf/
     - name: Test the code, tutorials and examples
+      timeout-minutes: 25
       if: ${{ always() }}
       run: |
-        uv pip install -e .[visa,netw,xlsx,plot] --group dev --compile -vvv
+        uv pip install -e .[visa,netw,xlsx,plot] --group dev --compile -v
         echo "Finished installing dependencies, now running tests"
         . .venv/bin/activate
         echo "Running tests with Python ${{ matrix.python-version }}"
-        python -m pytest -n auto --timeout=60 -v --junitxml=test-results/junit-${{ matrix.python-version }}.xml --junit-prefix=${{ matrix.python-version }}
+        python -m pytest -n auto --timeout=60 -v --junitxml=test-results/junit-${{ matrix.python-version }}.xml --junit-prefix=${{ matrix.python-version }} --dist loadscope
 
     - name: Upload Test Results
       if: always()
@@ -88,7 +92,7 @@ jobs:
 
     steps:
       - name: Download Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 

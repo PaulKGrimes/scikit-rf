@@ -1,5 +1,5 @@
 """
-circuit (:mod:`skrf.circuit`)
+:mod:`circuit <skrf.circuit>`
 ========================================
 
 The Circuit class represents a circuit of arbitrary topology,
@@ -56,6 +56,13 @@ Voltages and Currents
    Circuit.currents
    Circuit.currents_external
 
+Noise
+-----
+.. autosummary::
+   :toctree: generated/
+
+   Circuit.cs_external
+
 Circuit internals
 ------------------
 .. autosummary::
@@ -102,12 +109,13 @@ from typing import TYPE_CHECKING, TypedDict
 import numpy as np
 from typing_extensions import NotRequired, Unpack
 
-from .constants import S_DEF_DEFAULT, MemoryLayoutT, NumberLike
+from .constants import K_BOLTZMANN, S_DEF_DEFAULT
 from .media import media
 from .network import Network, connect, innerconnect, s2s
-from .util import subplots
+from .plotting import subplots
 
 if TYPE_CHECKING:
+    from .constants import MemoryLayoutT, NumberLike
     from .frequency import Frequency
 
 
@@ -181,7 +189,8 @@ class Circuit:
                  connections: list[list[tuple[Network, int]]],
                  name: str | None = None,
                  *,
-                 auto_reduce: bool = False, **kwargs: Unpack[_REDUCE_OPTIONS]) -> None:
+                 auto_reduce: bool = False,
+                 temperature: float | None = None, **kwargs: Unpack[_REDUCE_OPTIONS]) -> None:
         """
         Circuit constructor. Creates a circuit made of a set of N-ports networks.
 
@@ -202,6 +211,10 @@ class Circuit:
             Suitable for cases where only the S-parameters of the final circuit ports are of interest. Default is False.
             If `check_duplication`, `split_ground` or `max_nports` are provided as kwargs, `auto_reduce` will be
             automatically set to True, as this indicates an intent to use the `reduce_circuit` method.
+        temperature : float or None, optional
+            Physical temperature, in K, of the networks without noise data, for the circuit noise
+            (see :func:`cs_external`). These networks are then taken as passive, with the thermal noise
+            given by Bosma's theorem. Default is None: they are noiseless.
         **kwargs :
             keyword arguments passed to `reduce_circuit` method.
 
@@ -300,6 +313,7 @@ class Circuit:
         """
         self._connections = connections
         self.name = name
+        self.temperature = temperature
 
         # check if all networks have a name
         for cnx in self.connections:
@@ -471,7 +485,7 @@ class Circuit:
             self.connections = connections
             return None
 
-        return Circuit(connections=connections, name=name)
+        return Circuit(connections=connections, name=name, temperature=self.temperature)
 
     @classmethod
     def check_duplicate_names(cls, connections_list: list[tuple[int, tuple[Network, int]]]):
@@ -519,6 +533,10 @@ class Circuit:
         """
         Return a 1-port Network to be used as a Circuit port.
 
+        The network topology is::
+
+            (Port)
+
         Parameters
         ----------
         frequency : :class:`~skrf.frequency.Frequency`
@@ -544,7 +562,8 @@ class Circuit:
 
             In [18]: port1 = rf.circuit.Circuit.Port(freq, name='Port1')
         """
-        _media = media.DefinedGammaZ0(frequency, z0=z0)
+        from .media import DefinedGammaZ0
+        _media = DefinedGammaZ0(frequency, z0=z0)
         port = _media.match(name=name)
         port._ext_attrs['_is_circuit_port'] = True
         return port
@@ -553,6 +572,10 @@ class Circuit:
     def SeriesImpedance(cls, frequency: Frequency, Z: NumberLike, name: str, z0: float = 50) -> Network:
         """
         Return a 2-port network of a series impedance.
+
+        The network topology is::
+
+            (Port 1)-----[Z]-----(Port 2)
 
         Passing the frequency and name is mandatory.
 
@@ -581,7 +604,7 @@ class Circuit:
 
             In [17]: freq = rf.Frequency(start=1, stop=2, npoints=101)
 
-            In [18]: open = rf.circuit.Circuit.SeriesImpedance(freq, rf.INF, name='series_impedance')
+            In [18]: open = rf.circuit.Circuit.SeriesImpedance(freq, rf.constants.INF, name='series_impedance')
 
         """
         A = np.zeros(shape=(len(frequency), 2, 2), dtype=complex)
@@ -596,6 +619,14 @@ class Circuit:
     def ShuntAdmittance(cls, frequency: Frequency, Y: NumberLike, name: str, z0: float = 50) -> Network:
         """
         Return a 2-port network of a shunt admittance.
+
+        The network topology is::
+
+            (Port 1)-----(Port 2)
+                      |
+                     [Y]
+                      |
+                     Gnd
 
         Passing the frequency and name is mandatory.
 
@@ -624,7 +655,7 @@ class Circuit:
 
             In [17]: freq = rf.Frequency(start=1, stop=2, npoints=101)
 
-            In [18]: short = rf.circuit.Circuit.ShuntAdmittance(freq, rf.INF, name='shunt_admittance')
+            In [18]: short = rf.circuit.Circuit.ShuntAdmittance(freq, rf.constants.INF, name='shunt_admittance')
 
         """
         A = np.zeros(shape=(len(frequency), 2, 2), dtype=complex)
@@ -639,6 +670,10 @@ class Circuit:
     def Ground(cls, frequency: Frequency, name: str, z0: float = 50) -> Network:
         """
         Return a 1-port network of a grounded link.
+
+        The network topology is::
+
+            (Port)-----Gnd
 
         Passing the frequency and a name is mandatory.
 
@@ -679,6 +714,10 @@ class Circuit:
     def Open(cls, frequency: Frequency, name: str, z0: float = 50) -> Network:
         """
         Return a 1-port network of an open link.
+
+        The network topology is::
+
+            (Port)-----Open
 
         Passing the frequency and name is mandatory.
 
@@ -1250,6 +1289,27 @@ class Circuit:
                 port_indexes.append(idx_cnx)
         return port_indexes
 
+    @property
+    def port_names(self) -> list[str]:
+        """
+        Return the names of the "external" ports.
+
+        The names are given in the same order as the ports of the Network
+        returned by :func:`network`, ie. in the order the port Networks appear
+        in the connection list.
+
+        Returns
+        -------
+        port_names : list of str
+
+        See Also
+        --------
+        port_indexes
+        network
+        """
+        return [ntw.name for (ntw, _) in chain.from_iterable(self.connections)
+                if Circuit._is_port(ntw)]
+
     def _cnx_z0(self, cnx_k: list[tuple]) -> np.ndarray:
         """
         Return the characteristic impedances of a specific connections.
@@ -1359,13 +1419,91 @@ class Circuit:
         """
         Return the Network associated to external ports.
 
+        If the circuit is a 2-port and has noise (a noisy network, or `temperature` set),
+        the Network carries that noise, so that its noise properties (`nf`, `nfmin`, `rn`,
+        `g_opt`, `nf_circle`, ...) can be used. See :func:`cs_external`.
+
         Returns
         -------
         ntw : :class:`~skrf.network.Network`
             Network associated to external ports
+
+        See Also
+        --------
+        port_names
+        cs_external
         """
-        return Network(frequency = self.frequency, z0 = self.port_z0,
+        ntw = Network(frequency = self.frequency, z0 = self.port_z0,
                       s = self.s_external, name = self.name)
+        # the external ports are named, keep track of which port is where
+        ntw.port_names = self.port_names
+
+        if ntw.nports == 2 and (self.temperature is not None or any(n.noisy for n in self.networks_list())):
+            m = _noise_wave_map(ntw.a, ntw.z0)
+            ntw.noise = m @ self.cs_external @ m.conj().swapaxes(-1, -2)
+            ntw.noise_freq = self.frequency
+        return ntw
+
+    @property
+    def cs_external(self) -> np.ndarray:
+        r"""
+        Return the noise-wave correlation matrix of the external ports.
+
+        This is :math:`C_S = \langle c \, c^H \rangle`, in W/Hz, for the noise waves :math:`c`
+        leaving the external ports into noiseless matched loads, as power waves like
+        :func:`s_external`. A matched load at temperature :math:`T` gives :math:`k T`.
+
+        The noise of each network comes from:
+
+        * its noise data, for a noisy 2-port: its chain correlation matrix
+          :attr:`~skrf.network.Network.n` [#HR]_, converted to noise waves;
+        * otherwise, if `temperature` is set, Bosma's theorem [#Bosma]_: the network is taken
+          as passive and at that temperature, :math:`C_S = k T (I - S S^H)`;
+        * otherwise, nothing: the network is noiseless.
+
+        The port networks are noiseless, and so are the matched loads of the unconnected ports.
+
+        The global scattering matrix :func:`s` maps the waves leaving every network to the waves
+        incident on the external ports. With :math:`C_c` the correlation matrix of the networks'
+        noise waves, set in the same index space as :func:`C`, the noise waves of the external
+        ports [#WR]_ follow as
+
+        .. math::
+
+            C_S = M C_c M^H, \quad M = S_{[ports, :]}
+
+        Returns
+        -------
+        cs : :class:`numpy.ndarray`
+            shape `f x nb_ports x nb_ports`
+
+        References
+        ----------
+        .. [#HR] H. Hillbrand and P. H. Russer, "An efficient method for computer aided noise analysis
+            of linear amplifier networks", IEEE Transactions on Circuits and Systems, vol. 23, no. 4,
+            pp. 235-238, 1976.
+        .. [#WR] S. W. Wedge and D. B. Rutledge, "Wave techniques for noise modeling and measurement",
+            IEEE Transactions on Microwave Theory and Techniques, vol. 40, no. 11, pp. 2004-2012, 1992.
+        .. [#Bosma] H. Bosma, "On the theory of linear noisy systems", Philips Research Reports
+            Supplements, no. 10, 1967.
+        """
+        # same port re-ordering as in _C, the global matrix is not block diagonal by network
+        ntws = {k:v for k,v in self.networks_dict().items() if not Circuit._is_port(v)}
+        ntws_ports_reordering = {ntw:[] for ntw in ntws}
+        for (idx_cnx, (ntw, ntw_port)) in self.connections_list:
+            if ntw.name in ntws.keys():
+                ntws_ports_reordering[ntw.name].append([ntw_port, idx_cnx])
+
+        cs = np.zeros((len(self.frequency), self.dim, self.dim), dtype='complex')
+        for (ntw_name, ntw_ports) in ntws_ports_reordering.items():
+            cs_ntw = _noise_cs(ntws[ntw_name], self.temperature)
+            if cs_ntw is not None:
+                from_port, to_port = np.array(ntw_ports).T
+                cs[:, to_port[:, None], to_port] = cs_ntw[:, from_port[:, None], from_port]
+
+        m = self.s[:, self.port_indexes, :]
+        cs = m @ cs @ m.conj().swapaxes(-1, -2)
+        return _cs2cs(cs, self.port_z0, 'power', 'traveling')  # power waves, as s_external
 
     def s_active(self, a: NumberLike) -> np.ndarray:
         r"""
@@ -1803,7 +1941,6 @@ class Circuit:
             'label_shift_y': 0
 
         """
-
         nx = self._get_nx()
         G = self.G
 
@@ -1934,7 +2071,7 @@ def reduce_circuit(connections: list[list[tuple[Network, int]]],
     >>> import skrf as rf
     >>> import numpy as np
     >>> circuit = rf.circuit.Circuit(connections)
-    >>> reduced_cnxs = rf.reduce_circuit(connections)
+    >>> reduced_cnxs = rf.circuit.reduce_circuit(connections)
     >>> reduced_circuit = rf.circuit.Circuit(reduced_cnxs)
     >>> ntwkA = circuit.network
     >>> ntwkB = reduced_circuit.network
@@ -1951,6 +2088,8 @@ def reduce_circuit(connections: list[list[tuple[Network, int]]],
                     Circuit._is_port(ntwk)
                     or ntwk.nports > max_nports
                     or ntwk.name in ignore_ntwk_names
+                    # connect() does not carry the noise of multi-ports, Circuit does
+                    or ntwk.noisy
                 )
                 for ntwk, _ in cnx
             )
@@ -2127,3 +2266,66 @@ def reduce_circuit(connections: list[list[tuple[Network, int]]],
         max_nports=max_nports,
         dynamic_networks=dynamic_networks,
     )
+
+
+def _noise_wave_map(a: np.ndarray, z0: np.ndarray) -> np.ndarray:
+    """
+    Return the matrix M mapping the noise waves of a 2-port to its chain noise sources.
+
+    For a 2-port of ABCD matrix `a` and port impedances `z0`, :math:`[v_n, i_n]^T = M c`,
+    where `c` are the power waves leaving the ports into noiseless matched loads and
+    :math:`v_n, i_n` the input noise sources of the chain representation, so that
+    :math:`C_A = M C_S M^H`.
+    """
+    r = np.sqrt(z0.real)
+    m = np.empty_like(a)
+    m[:, 0, 0] = z0[:, 0] / r[:, 0]
+    m[:, 1, 0] = -1 / r[:, 0]
+    m[:, 0, 1] = -(a[:, 0, 0] * z0[:, 1] + a[:, 0, 1]) / r[:, 1]
+    m[:, 1, 1] = -(a[:, 1, 0] * z0[:, 1] + a[:, 1, 1]) / r[:, 1]
+    return m
+
+
+def _noise_cs(ntw: Network, temperature: float | None) -> np.ndarray | None:
+    """
+    Return the noise-wave correlation matrix of a network, in traveling waves as `Circuit.s`.
+
+    From the noise data of a noisy 2-port, else from Bosma's theorem if `temperature` is set,
+    else None (noiseless).
+    """
+    if ntw.noisy and ntw.nports == 2:
+        m = np.linalg.inv(_noise_wave_map(ntw.a, ntw.z0))
+        cs = m @ ntw.n @ m.conj().swapaxes(-1, -2)
+    elif temperature is not None:
+        s = s2s(ntw.s, ntw.z0, 'power', ntw.s_def)
+        dissipation = np.eye(ntw.nports) - s @ s.conj().swapaxes(-1, -2)
+        if np.linalg.eigvalsh(dissipation).min() < -1e-3:
+            raise ValueError(f'Network {ntw.name} has no noise data and is not passive, '
+                             'so its noise cannot be set by its temperature. Give it noise data.')
+        cs = K_BOLTZMANN * temperature * dissipation
+    else:
+        return None
+
+    return _cs2cs(cs, ntw.z0, 'traveling', 'power')
+
+
+def _cs2cs(cs: np.ndarray, z0: np.ndarray, s_def_new: str, s_def_old: str) -> np.ndarray:
+    r"""
+    Convert a noise-wave correlation matrix to another wave definition, as
+    :func:`~skrf.network.s2s` does for scattering parameters. Only 'power' and 'traveling'.
+
+    Noise waves leave ports terminated in their reference impedance, so in either definition
+    nothing is incident, :math:`a = 0` and :math:`v = -z_0 i`. The voltage and current relations
+    of :func:`~skrf.network.s2s` then give one factor per port,
+    :math:`b_{power} = \sqrt{\Re z_0} / \sqrt{z_0} \, b_{traveling}`, which is 1 for a real `z0`.
+    :func:`~skrf.network.s2s` itself does not apply: it normalises by the incident wave, and
+    noise waves are absolute amplitudes.
+    """
+    if s_def_new == s_def_old:
+        return cs
+    d = np.sqrt(z0.real) / np.sqrt(z0)  # traveling to power
+    if (s_def_old, s_def_new) == ('power', 'traveling'):
+        d = 1 / d
+    elif (s_def_old, s_def_new) != ('traveling', 'power'):
+        raise ValueError(f'Unsupported noise-wave conversion: {s_def_old} to {s_def_new}')
+    return d[:, :, None] * cs * d.conj()[:, None, :]

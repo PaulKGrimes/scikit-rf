@@ -78,7 +78,6 @@ from pickle import UnpicklingError
 from typing import Any
 
 import numpy as np
-from pandas import DataFrame, ExcelWriter, Series
 
 from ..frequency import Frequency
 from ..network import Network
@@ -256,7 +255,7 @@ def write(file, obj, overwrite = True):
         fid.close()
 
 def read_all(dir: str | Path = '.', sort = True, contains = None, f_unit = None,
-        obj_type=None, files: list=None, recursive=False) -> dict:
+        obj_type=None, files: list | None = None, recursive=False) -> dict:
     """
     Read all skrf objects in a directory.
 
@@ -636,15 +635,15 @@ def statistical_2_touchstone(file_name, new_file_name=None,\
     if remove_tmp_file:
         os.rename(new_file_name,file_name)
 
-def network_2_spreadsheet(ntwk: Network, file_name: str | Path = None,
+def network_2_spreadsheet(ntwk: Network, file_name: str | Path | None = None,
         file_type: str = 'excel', form: str ='db', *args, **kwargs):
     r"""
     Write a Network object to a spreadsheet, for your boss.
 
     Write the s-parameters  of a network to a spreadsheet, in a variety
     of forms. This functions makes use of the pandas module, which in
-    turn makes use of the xlrd module. These are imported during this
-    function call. For more details about the file-writing functions
+    turn makes use of the openpyxl module for excel files. These are imported
+    during this function call. For more details about the file-writing functions
     see the `pandas.DataFrom.to_???` functions.
 
 
@@ -658,7 +657,8 @@ def network_2_spreadsheet(ntwk: Network, file_name: str | Path = None,
     ntwk :  :class:`~skrf.network.Network` object
         the network to write
     file_name : str, Path or None
-        the file_name to write. if None,  ntwk.name is used.
+        the file_name to write. if None,  ntwk.name is used, with the
+        extension `.csv`, `.xlsx` or `.html` depending on `file_type`.
     file_type : ['csv','excel','html']
         the type of file to write. See `pandas.DataFrame.to_???` functions.
     form : 'db','ma','ri'
@@ -674,7 +674,9 @@ def network_2_spreadsheet(ntwk: Network, file_name: str | Path = None,
     --------
     networkset_2_spreadsheet : writes a spreadsheet for many networks
     """
-    file_extns = {'csv':'csv','excel':'xls','html':'html'}
+    from pandas import DataFrame, Series
+
+    file_extns = {'csv':'csv','excel':'xlsx','html':'html'}
 
     form = form.lower()
     if form not in ['db','ri','ma']:
@@ -714,11 +716,12 @@ def network_2_spreadsheet(ntwk: Network, file_name: str | Path = None,
                 Series(ntwk.s_im[:,m,n], index = index)
 
     df = DataFrame(d)
-    df.__getattribute__(f'to_{file_type}')(file_name,
-        index_label=f'Freq({ntwk.frequency.unit})', **kwargs)
+    # label the frequency column through the index name, as DataFrame.to_html() has no `index_label`
+    df.index.name = f'Freq({ntwk.frequency.unit})'
+    df.__getattribute__(f'to_{file_type}')(file_name, **kwargs)
 
-def network_2_dataframe(ntwk: Network, attrs: list[str] =None,
-        ports: list[tuple[int, int]] = None, port_sep: str | None = None):
+def network_2_dataframe(ntwk: Network, attrs: list[str] | None = None,
+        ports: list[tuple[int, int]] | None = None, port_sep: str | None = None):
     """
     Convert one or more attributes of a network to a pandas DataFrame.
 
@@ -741,6 +744,8 @@ def network_2_dataframe(ntwk: Network, attrs: list[str] =None,
     -------
     df : pandas DataFrame Object
     """
+    from pandas import DataFrame
+
     if attrs is None:
         attrs = ["s_db"]
     if ports is None:
@@ -756,7 +761,7 @@ def network_2_dataframe(ntwk: Network, attrs: list[str] =None,
             d[f'{attr} {m+1}{port_sep}{n+1}'] = attr_array[:, m, n]
     return DataFrame(d, index=ntwk.frequency.f)
 
-def networkset_2_spreadsheet(ntwkset: NetworkSet, file_name: str = None, file_type: str = 'excel',
+def networkset_2_spreadsheet(ntwkset: NetworkSet, file_name: str | Path | None = None, file_type: str = 'excel',
     *args, **kwargs):
     r"""
     Write a NetworkSet object to a spreadsheet, for your boss.
@@ -764,9 +769,11 @@ def networkset_2_spreadsheet(ntwkset: NetworkSet, file_name: str = None, file_ty
     Write  the s-parameters  of a each network in the networkset to a
     spreadsheet. If the `excel` file_type is used, then each network,
     is written to its own sheet, with the sheetname taken from the
-    network `name` attribute.
+    network `name` attribute. For the other file types, each network is
+    written to its own file, named after the network.
     This functions makes use of the pandas module, which in turn makes
-    use of the xlrd module. These are imported during this function.
+    use of the openpyxl module for excel files. These are imported during
+    this function.
 
 
     .. note::
@@ -778,8 +785,8 @@ def networkset_2_spreadsheet(ntwkset: NetworkSet, file_name: str = None, file_ty
     ----------
     ntwkset :  :class:`~skrf.networkSet.NetworkSet` object
         the network to write
-    file_name : str, None
-        the file_name to write. if None,  ntwk.name is used.
+    file_name : str, Path or None
+        the file_name to write. if None,  ntwkset.name is used.
     file_type : ['csv','excel','html']
         the type of file to write. See `pandas.DataFrame.to_???` functions.
     form : 'db','ma','ri'
@@ -795,6 +802,8 @@ def networkset_2_spreadsheet(ntwkset: NetworkSet, file_name: str = None, file_ty
     --------
     networkset_2_spreadsheet : writes a spreadsheet for many networks
     """
+    from pandas import ExcelWriter
+
     if ntwkset.name is None and file_name is None:
         raise(ValueError('Either ntwkset must have name or give a file_name'))
     if file_name is None:
@@ -802,12 +811,14 @@ def networkset_2_spreadsheet(ntwkset: NetworkSet, file_name: str = None, file_ty
 
     if file_type == 'excel':
         # add file extension if missing
+        file_name = os.fspath(file_name)
         if not file_name.endswith('.xlsx'):
             file_name += '.xlsx'
         with ExcelWriter(file_name) as writer:
             [network_2_spreadsheet(k, writer, sheet_name=k.name, **kwargs) for k in ntwkset]
     else:
-        [network_2_spreadsheet(k,*args, **kwargs) for k in ntwkset]
+        # one file per network, named after the network
+        [network_2_spreadsheet(k, None, file_type, *args, **kwargs) for k in ntwkset]
 
 
 StringBuffer = StringIO
@@ -868,9 +879,12 @@ def from_json_string(obj_string):
     ntwk.variables = obj['variables']
     ntwk.name = obj['name']
     ntwk.comments = obj['comments']
-    ntwk.port_names = obj['port_names']
     ntwk.z0 = np.array(obj['_z0'])[..., 0] + np.array(obj['_z0'])[..., 1] * 1j  # recreate complex numbers
     ntwk.s = np.array(obj['_s'])[..., 0] + np.array(obj['_s'])[..., 1] * 1j
+    # after the s-parameters, the number of ports has to be known to be able to
+    # check that there is a name for every port. 'port_names' is the key used
+    # before port_names became a property, accept it as well.
+    ntwk.port_names = obj.get('_port_names', obj.get('port_names'))
     ntwk.frequency = Frequency.from_f(np.array(obj['_frequency']['flist']),
                                          unit=obj['_frequency']['funit'])
     return ntwk

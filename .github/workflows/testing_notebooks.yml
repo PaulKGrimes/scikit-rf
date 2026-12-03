@@ -12,12 +12,12 @@ jobs:
         python-version: ['3.12']
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
-    - uses: astral-sh/setup-uv@v7
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
     - name: Install dependencies for Notebooks
       run: |
@@ -29,4 +29,4 @@ jobs:
       if: ${{ always() }}
       run: |
         . .venv/bin/activate
-        python -m pytest -n=auto --junitxml=test-results/junit-${{ matrix.python-version }}.xml --junit-prefix=${{ matrix.python-version }} --nbval-lax --nbval-current-env --dist loadscope
+        python -m pytest --junitxml=test-results/junit-${{ matrix.python-version }}.xml --junit-prefix=${{ matrix.python-version }} --nbval-lax --nbval-current-env --dist loadscope
